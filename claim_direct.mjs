@@ -235,7 +235,11 @@ const req = https.request('https://faucet.flop.network/v1/testnet/agent-claims',
       }
     }
     // Do not print signature/receipt; print outcome fields only.
-    const out = { httpStatus: res.statusCode, nonce, address: pub.address, ...parsed, ...zombieFlags(res.statusCode, parsed) };
+    // FIX6: non-quick status poll may replace parsed with the /status
+    // result (httpStatus 502) — zombie flags must use THAT status, not the
+    // outer 202, or bare502 is always false.
+    const finalStatus = (parsed && parsed.httpStatus != null) ? parsed.httpStatus : res.statusCode;
+    const out = { httpStatus: res.statusCode, nonce, address: pub.address, ...parsed, ...zombieFlags(finalStatus, parsed) };
     delete out.signature; delete out.receipt;
     console.log(JSON.stringify(out, null, 2));
     const stateDir = path.join(home, 'workspace/flop-testnet/state');

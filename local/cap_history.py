@@ -129,21 +129,27 @@ with concurrent.futures.ThreadPoolExecutor(24) as ex:
             fail += 1
         else:
             result[miner] = stats; ok += 1
+_SHARED_TUNNEL = ('trycloudflare.com','duckdns.org','runpod.net','ngrok-free.app','serveo.net','loca.lt','lhr.life')
 def fleet_key(endpoint):
     # Operator-domain fleet pattern: gc-#.tensormesh.app -> tensormesh-gc;
-    # *.sslip.io same IP/host suffix -> sslip:<ip-ish label>; else the
-    # registrable domain (m51.flopmesh.com -> flopmesh.com).
+    # *.sslip.io same IP/host suffix -> sslip:<ip-ish label>; numbered
+    # prefix m51.flopmesh.com -> m#.flopmesh.com; else registrable domain.
+    # FIX6: shared tunnel/hosting domains return None — unrelated miners
+    # there must not merge into one fleet (one bad miner would evict all).
     try:
         host = re.sub(r'^https?://', '', endpoint or '').split('/')[0].split(':')[0].lower()
     except Exception:
         return None
     if not host: return None
+    if any(host == s or host.endswith('.' + s) for s in _SHARED_TUNNEL): return None
     if re.match(r'gc-\d+\.', host) and host.endswith('tensormesh.app'): return 'tensormesh-gc'
     if host.endswith('.sslip.io'):
         labels = host[:-len('.sslip.io')].split('.')
         ipish = [l for l in labels if re.fullmatch(r'\d+-\d+-\d+-\d+', l)]
         return 'sslip:' + (ipish[0] if ipish else '.'.join(labels[-1:]))
     parts = host.split('.')
+    if len(parts) >= 3:
+        return re.sub(r'\d+', '#', parts[0]) + '.' + '.'.join(parts[-2:])
     return '.'.join(parts[-2:]) if len(parts) >= 2 else host
 fleets = {}
 for miner, stats in result.items():

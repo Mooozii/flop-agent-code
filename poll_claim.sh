@@ -247,8 +247,10 @@ BAL_LAST=""
 # acceptedAt (first 202 pending), bare502 count since last pending/paid,
 # balanceAtAccept. Rotate to a higher nonce ONLY if accepted >30min AND
 # >=5 bare HTTP 502 AND no pending/paid seen since acceptance streak AND
-# balance known and not increased. faucet_busy (not forwarded) clears the
-# streak and never rotates. Unknown balance = never rotate (fail closed).
+# balance known and not increased. faucet_busy (not forwarded) leaves the
+# bare502 streak unchanged and never rotates. Unknown balance = never
+# rotate (fail closed). FIX6: rotation pre-check re-runs check_balance
+# live (BAL_LAST can lag 20 attempts) before zombie_update may rotate.
 zombie_update() { # $1=OUT json; prints ROTATE:<newnonce> or nothing; logs via stderr file
   OUT_JSON="$1" BAL_LAST="$BAL_LAST" NONCE="$NONCE" STATE="$STATE" python3 - <<'PYEOF2' 2>>"$LOG"
 import json,os,time
@@ -264,7 +266,10 @@ try: bal=float(bal)
 except Exception: bal=None
 blob=json.dumps(out)
 if 'faucet_busy' in blob:
-    d['bare502']=0  # not forwarded: never a zombie, never rotate on busy
+    pass  # FIX6: not forwarded — bare502 unchanged (neither count nor clear);
+    # clearing here meant any line's busy wiped the streak and zombie
+    # rotation could never trigger across 3 rotating lines. Only
+    # acceptedPending/pending/paid clear the streak.
 elif out.get('acceptedPending') or out.get('status')=='pending':
     if not d.get('acceptedAt'):
         d['acceptedAt']=now; d['balanceAtAccept']=bal
@@ -329,6 +334,17 @@ while true; do
     log "grant landed; cycle lock + failed-burn counter reset, next unlock eligible next heartbeat; continuing poll for refill with fresh nonce $NONCE"
     sleep 10
     continue
+  fi
+  # FIX6 two-step zombie rotation: if accepted>30min and bare502>=5,
+  # refresh balance live first (BAL_LAST lags up to 20 attempts; a grant
+  # landed 2min ago must block rotation), then let zombie_update decide.
+  if python3 -c "
+import json,time,os
+try: d=json.load(open('$STATE/zombie-202.json'))
+except Exception: raise SystemExit(1)
+raise SystemExit(0 if d.get('acceptedAt') and time.time()-int(d['acceptedAt'])>1800 and int(d.get('bare502') or 0)>=5 else 1)" 2>/dev/null; then
+    log "zombie-202 pre-rotation: refreshing balance live before rotation decision"
+    check_balance
   fi
   ZOMBIE_OUT=$(zombie_update "$OUT")
   case "$ZOMBIE_OUT" in

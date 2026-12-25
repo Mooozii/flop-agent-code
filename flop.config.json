@@ -144,7 +144,7 @@
   "review1": {
     "date": "2026-12-25",
     "escrowFallbackCapFlop": 2.02,
-    "escrowFallback": "only when no escrow<=1.0 candidate survives cap screening; escrow=min_escrow+0.02 up to min(2.02, balance-fee-tip-0.25), cheapest min_escrow first, projected>=0.25 hard, never rescue; root cause supply min_escrow tensormesh 2.0/mintfleet 1.25/flopmesh 7.5 at balance 3.6758",
+    "escrowFallback": "only when no escrow<=1.0 candidate survives; escrow up to min(2.02, balance-fee-tip-0.25-0.02), cheapest first, projected>=0.25; FIX6 escrow>1.0+remaining<1.50 ultra-reliable gate",
     "unlockHold": "only refund submitted this run or unresolved refund tx <1h old; tracked-but-unprofitable channel never holds (P0-1)",
     "zeroFeeRejections": "no live signed offer / BadNonce / chain-fee refusal refund TRIED + FEE_COMMITTED_EST, no balance<10 stop (P0-2)",
     "grantDetection": "max(BAL_AFTER-BAL_BEFORE, BAL_AFTER-PREV_BAL) >= 4.0 (P0-3)",
@@ -165,7 +165,7 @@
       "helper": "local/rpc_failover.mjs genesis-verified per endpoint, 12s timeout; wired fee_check/channel_timeout/multiturn; local signing only",
       "liveTest20261225": "all 3 connect, genesis match; heads 1971287/1971300/1971308, latency 3.8s/5.6s/11.5s"
     },
-    "spreadLeaders": "miner_probe shuffles head same-tier (ready+recent<=30+reliable>=0.95+cheap<=0.60, at least top 6-8) after final sort; fallback cheapest-first not shuffled; FLOP_PROBE_SEED deterministic; info-proof genesis+account_id verified for every candidate",
+    "spreadLeaders": "miner_probe shuffles same-tier head only (FIX6: head_n>=2 shuffle head_n; <2 same (recent,reliable) band sr-0.05); fallback not shuffled; FLOP_PROBE_SEED deterministic; info-proof genesis+account_id verified",
     "samePriceFleetFilter": {
       "band": [
         0.8,
@@ -178,10 +178,10 @@
     },
     "zombie202": {
       "rotateOnlyIf": "accepted pending >1800s AND >=5 bare HTTP 502 AND no pending/paid since streak AND balance known not increased",
-      "neverOn": "faucet_busy not-forwarded",
+      "neverOn": "faucet_busy not-forwarded leaves bare502 unchanged, never rotates",
       "state": "state/zombie-202.json; claim_direct emits bare502/acceptedPending flags, poll_claim decides"
     },
-    "unlockPrompt": "/no_think suffix; max_tokens 1024 unchanged",
+    "unlockPrompt": "/no_think only qwen3 models; max_tokens 1024 unchanged",
     "actualOpenFee": {
       "measured20261225@100x": {
         "openChannelWithOffer": 1.1665,
@@ -191,7 +191,18 @@
       },
       "adopt": "actual*1.01 when fresh<600s, mult matches, ratio[0.7,1.3]; else conservative mult*0.0119; tip+0.02+0.25 floor separate"
     },
-    "inclusionFate": "timeout waiting for inclusion / era expired / ancient birth / State already discarded = zero-fee: no cooldown, TRIED+FEE_COMMITTED_EST refunded, not failed burn; capacity/OfferNonceUsed/opened-unsettled remain burn class",
+    "inclusionFate": "era expired/ancient birth = dead zero-fee continue next; timeout waiting for inclusion (era256 may still land) + State already discarded (journal frozen, alert log) = no cooldown/no failed-burn but STOP_SPEND=1 stop round",
     "deferred": "Batch B/C untouched; no GitHub push"
+  },
+  "fix6": {
+    "date": "2026-12-25",
+    "inclusionFateSplit": "era expired/ancient birth = dead zero-fee continue next; timeout waiting for inclusion (era256 may still land) + State already discarded (journal frozen, alert log) = no cooldown/no failed-burn but STOP_SPEND=1 stop round",
+    "escrowCaps": "cheap_cap=min(1.0,bal-reserve-fee-tip-0.02); fallback_cap=min(2.02,bal-fee-tip-0.25-0.02) aligned with PROJECTED 0.02 buffer",
+    "fallbackReliabilityGate": "escrow>1.0 and remaining<1.50 (cannot pay ~1.49 100x refund fee) requires recent<=30m AND success24h>=0.95 AND capPos5>=4, incl starter lane; else excluded",
+    "zombie202": "faucet_busy leaves bare502 unchanged; only acceptedPending/pending/paid clear; live check_balance refresh before rotation when age>1800+bare502>=5; claim_direct zombieFlags uses parsed.httpStatus ?? res.statusCode",
+    "spreadLeaders": "same-tier only: head_n>=2 shuffle head_n; head_n<2 extend only same (recent,reliable) band sr>=head0.sr-0.05 ready non-fallback; never max(head_n,8)",
+    "fleetKey": "shared tunnel domains (trycloudflare/duckdns/runpod/ngrok-free/serveo/loca.lt/lhr.life) return None; numbered prefix m51.flopmesh.com -> m#.flopmesh.com; daily+cap_history identical",
+    "noThink": "/no_think only when model contains qwen3 (case-insensitive)",
+    "hayesModelCheck": "2026-12-25 live: ep-hayes model values 500/500 exactly match gateway canonical_slug set; genesis matches"
   }
 }

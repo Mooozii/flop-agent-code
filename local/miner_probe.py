@@ -83,8 +83,8 @@ def key(c):
 
 head.sort(key=key)
 # Batch A spreadLeaders: shuffle the head same-tier group (ready +
-# recent<=30m + reliable>=0.95 + cheap<=0.60; at least top 6-8 when
-# available) so every agent does not stampede the #1 miner into
+# recent<=30m + reliable>=0.95 + cheap<=0.60; FIX6 strictly same-tier,
+# never expanded across tiers) so every agent does not stampede the #1 miner into
 # capacity-full/OfferNonceUsed burns. Tier order beyond head preserved;
 # fallback tier (cheapest-first) is NOT shuffled. Seed via
 # FLOP_PROBE_SEED for deterministic tests.
@@ -99,10 +99,28 @@ _head_n = 0
 for c in head:
     if _tier(c): _head_n += 1
     else: break
-_shuffle_n = min(len(head), max(_head_n, 8)) if head and not head[0].get("fallback") else 0
-# only extend to 6-8 within the same ready/non-fallback prefix
-while _shuffle_n > _head_n and _shuffle_n > 0 and (head[_shuffle_n-1].get("fallback") or not head[_shuffle_n-1].get("ready")):
-    _shuffle_n -= 1
+# FIX6: shuffle ONLY the same tier. Old max(_head_n,8) expanded a 2-miner
+# head into 8, washing low-success/high-price miners into #1 (75% odds).
+# head_n>=2: shuffle exactly head_n. head_n<2: extend only to miners in
+# the same (recent, reliable) band as head[0] with sr >= head0.sr-0.05,
+# ready and non-fallback; never cross tiers.
+def _sr(c):
+    return c.get("kiyo_success") if isinstance(c.get("kiyo_success"), (int, float)) and (c.get("kiyo_n_open") or 0) >= 5 else (c.get("success_rate") if isinstance(c.get("success_rate"), (int, float)) else 0.5)
+def _band(c):
+    lsm = c.get("last_settled_min")
+    recent = isinstance(lsm, (int, float)) and lsm <= 30
+    return (recent, _sr(c) >= 0.95)
+_shuffle_n = 0
+if head and not head[0].get("fallback") and head[0].get("ready"):
+    if _head_n >= 2:
+        _shuffle_n = _head_n
+    else:
+        _b0, _s0 = _band(head[0]), _sr(head[0])
+        for c in head:
+            if c.get("ready") and not c.get("fallback") and _band(c) == _b0 and _sr(c) >= _s0 - 0.05:
+                _shuffle_n += 1
+            else:
+                break
 if _shuffle_n >= 2:
     _grp = head[:_shuffle_n]; _rng.shuffle(_grp); head[:_shuffle_n] = _grp
     print(f"probe spreadLeaders: shuffled head {_shuffle_n} (same-tier {_head_n})")

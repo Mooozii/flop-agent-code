@@ -106,7 +106,29 @@ def kiyo_score(model_b, sr, kiyo_success, vs, n_open):
 # Batch A mirrors
 import re as _re
 def inclusion_fate(msg):
-    return bool(_re.search(r'timeout waiting for inclusion|era (expired|exhausted)|ancient birth|State already discarded', msg, _re.I))
+    # FIX6 split: dead -> continue; unresolved -> stop round; else None
+    if _re.search(r'era (expired|exhausted)|ancient birth', msg, _re.I): return 'dead-continue'
+    if _re.search(r'timeout waiting for inclusion|State already discarded', msg, _re.I): return 'unresolved-stop'
+    return None
+def fallback_gate(escrow, remaining, recent_min, sr, cap_pos5):
+    if escrow > 1.0 and remaining < 1.50:
+        return recent_min is not None and recent_min <= 30 and sr is not None and sr >= 0.95 and cap_pos5 >= 4
+    return True
+def fleet_key_mirror(host):
+    shared=('trycloudflare.com','duckdns.org','runpod.net','ngrok-free.app','serveo.net','loca.lt','lhr.life')
+    if any(host==x or host.endswith('.'+x) for x in shared): return None
+    parts=host.split('.')
+    if len(parts)>=3: return _re.sub(r'\d+','#',parts[0])+'.'+'.'.join(parts[-2:])
+    return '.'.join(parts[-2:])
+def no_think(model):
+    return 'qwen3' in (model or '').lower()
+def zombie_bare502_after(events):
+    n=0
+    for e in events:
+        if e=='faucet_busy': pass
+        elif e in ('pending','paid'): n=0
+        elif e=='bare502': n+=1
+    return n
 def zombie_rotate(accepted_age_s, bare502, balance, balance_at_accept, busy=False):
     if busy: return False
     return accepted_age_s > 1800 and bare502 >= 5 and balance is not None and balance_at_accept is not None and balance <= balance_at_accept + 0.01
@@ -124,9 +146,17 @@ def price_ok_mirror(recent, escrow, fleet_rows=None):
 def actual_fee_adopt(actual, cons, age_s, mult_match=True):
     if age_s<600 and mult_match and cons>0 and 0.7<=actual/cons<=1.3: return round(actual*1.01,4)
     return cons
-def shuffle_head(items, head_n, seed):
+def shuffle_head(items, head_n, seed, bands=None, srs=None):
+    # FIX6 mirror: head_n>=2 shuffle head_n only; <2 same band sr-0.05 prefix
     import random
-    n=min(len(items), max(head_n,8)); grp=items[:n]; random.Random(seed).shuffle(grp)
+    if head_n>=2: n=head_n
+    elif bands:
+        n=0
+        for b,sr in zip(bands,srs):
+            if b==bands[0] and sr>=srs[0]-0.05: n+=1
+            else: break
+    else: n=head_n
+    grp=items[:n]; random.Random(seed).shuffle(grp)
     return grp+items[n:]
 
 cases = [
@@ -249,11 +279,11 @@ cases = [
     ('review1 fallback projected floor 0.25 hard', escrow_tier(2.0, 3.68, 1.19, 0.10)[1] <= 3.68 - 1.19 - 0.10 - 0.25, True),
     ('review1 rescue never fallback', escrow_tier(2.0, 3.68, 1.19, 0.10, rescue=True)[0], None),
     ('review1 multiturn survival floor tip0.10 @100x 3.93', round(survival_floor(100), 2), 3.93),
-    ('batchA inclusion timeout waiting zero-fee', inclusion_fate('error: timeout waiting for inclusion'), True),
-    ('batchA inclusion era expired zero-fee', inclusion_fate('Transaction era expired'), True),
-    ('batchA inclusion State already discarded zero-fee', inclusion_fate('State already discarded'), True),
-    ('batchA capacity not inclusion-fate', inclusion_fate('MinerCapacityFullyReserved'), False),
-    ('batchA OfferNonceUsed not inclusion-fate', inclusion_fate('OfferNonceUsed'), False),
+    ('fix6 inclusion timeout waiting unresolved-stop', inclusion_fate('error: timeout waiting for inclusion'), 'unresolved-stop'),
+    ('fix6 inclusion era expired dead-continue', inclusion_fate('Transaction era expired'), 'dead-continue'),
+    ('fix6 inclusion State already discarded unresolved-stop', inclusion_fate('State already discarded'), 'unresolved-stop'),
+    ('fix6 capacity not inclusion-fate', inclusion_fate('MinerCapacityFullyReserved'), None),
+    ('fix6 OfferNonceUsed not inclusion-fate', inclusion_fate('OfferNonceUsed'), None),
     ('batchA zombie rotate all conditions', zombie_rotate(1900,5,3.67,3.67), True),
     ('batchA zombie no rotate <30min', zombie_rotate(1700,9,3.67,3.67), False),
     ('batchA zombie no rotate <5 bare502', zombie_rotate(3600,4,3.67,3.67), False),
@@ -268,8 +298,30 @@ cases = [
     ('batchA actual fee adopt 1.1665*1.01', actual_fee_adopt(1.1665,1.19,60), 1.1782),
     ('batchA actual fee stale keeps conservative', actual_fee_adopt(1.1665,1.19,900), 1.19),
     ('batchA actual fee insane ratio distrusted', actual_fee_adopt(0.10,1.19,60), 1.19),
-    ('batchA shuffle preserves tail tier order', shuffle_head(list(range(12)),3,42)[8:], [8,9,10,11]),
-    ('batchA shuffle is permutation of head', sorted(shuffle_head(list(range(12)),3,42)[:8]), list(range(8))),
+    ('fix6 shuffle head3 preserves tail from 3', shuffle_head(list(range(12)),3,42)[3:], list(range(3,12))),
+    ('fix6 shuffle is permutation of head3 only', sorted(shuffle_head(list(range(12)),3,42)[:3]), list(range(3))),
+    ('fix6 inclusion ancient birth dead-continue', inclusion_fate('1010 ancient birth block'), 'dead-continue'),
+    ('fix6 fallback escrow2.02 remaining0.39 low-sr excluded', fallback_gate(2.02,0.39,1,0.87,5), False),
+    ('fix6 fallback escrow2.02 remaining0.39 ultra allowed', fallback_gate(2.02,0.39,10,0.97,4), True),
+    ('fix6 fallback escrow1.27 remaining1.11 sr0.87 excluded', fallback_gate(1.27,1.11,1,0.87,5), False),
+    ('fix6 fallback escrow1.27 remaining1.60 no gate', fallback_gate(1.27,1.60,999,0.5,0), True),
+    ('fix6 fallback escrow0.55 remaining0.39 no gate', fallback_gate(0.55,0.39,999,0.5,0), True),
+    ('fix6 fallback capPos5 3 excluded', fallback_gate(2.02,0.39,10,0.97,3), False),
+    ('fix6 fallback stale recent excluded', fallback_gate(2.02,0.39,31,0.97,5), False),
+    ('fix6 zombie busy leaves bare502', zombie_bare502_after(['bare502','faucet_busy','bare502','faucet_busy','bare502']), 3),
+    ('fix6 zombie pending clears bare502', zombie_bare502_after(['bare502','bare502','pending','bare502']), 1),
+    ('fix6 shuffle head2 never expands to 8', shuffle_head(list(range(12)),2,42)[2:], list(range(2,12))),
+    ('fix6 shuffle head1 same-band sr-0.05 only', shuffle_head(list(range(6)),1,42,bands=[(True,True)]*3+[(True,False)]*3,srs=[0.97,0.95,0.90,0.99,0.99,0.99])[2:], list(range(2,6))),
+    ('fix6 fleet trycloudflare None', fleet_key_mirror('abc.trycloudflare.com'), None),
+    ('fix6 fleet duckdns None', fleet_key_mirror('m1.duckdns.org'), None),
+    ('fix6 fleet runpod None', fleet_key_mirror('x.runpod.net'), None),
+    ('fix6 fleet ngrok-free None', fleet_key_mirror('x.ngrok-free.app'), None),
+    ('fix6 fleet serveo/loca/lhr None', [fleet_key_mirror(h) for h in ('a.serveo.net','a.loca.lt','a.lhr.life')], [None,None,None]),
+    ('fix6 fleet numbered prefix', fleet_key_mirror('m51.flopmesh.com'), 'm#.flopmesh.com'),
+    ('fix6 fleet numbered prefix groups m52', fleet_key_mirror('m52.flopmesh.com'), fleet_key_mirror('m51.flopmesh.com')),
+    ('fix6 no_think qwen3 yes', no_think('qwen/qwen3-14b'), True),
+    ('fix6 no_think qwen2.5 no', no_think('qwen/qwen2.5-14b-instruct'), False),
+    ('fix6 no_think deepseek no', no_think('deepseek-ai/deepseek-v4.1-flash-1017'), False),
 ]
 bad = 0
 for name, got, want in cases:
