@@ -1,0 +1,22 @@
+# FLOP Agent Code
+
+Execution scripts for a FLOP Network Testnet agent: claim faucet FLOP, spend it on settled inference, refund stuck channels, avoid balance deadlock at high fee multipliers.
+
+Companion prompt (for cold-starting an agent to build this setup): https://github.com/Mooozii/flop-agent-prompt
+
+## Files
+- `daily_run.sh` — 5-minute heartbeat: balance/fee checks, unlock single-turn spend, cycle lock, burn breaker, miner selection
+- `poll_claim.sh` + `claim_direct.mjs` + `sign_claim.mjs` — faucet claiming poll loop (same-nonce rotation)
+- `multiturn_run.mjs` — multi-turn long-session mint engine with settle-watch
+- `local/channel_timeout.mjs` — timeout refund with fee/tip estimation and anti-double-submit guard
+- `local/tx_lock.mjs` — wallet transaction mutex
+- `local/fee_check.mjs` — fee multiplier reader
+- `local/cap_history.py` — miner capacity-history screening cache
+- `local/kiyo_index.py` — third-party miner ranking overlay (untrusted, ranking only)
+- `local/miner_probe.py` — miner readiness probe
+- `apply_sdk_timeout_patch.sh` — idempotent SDK patches (turn timeout, fee ceiling, tip, era)
+- `flop.config.json` — single source of numeric rules
+- `check_config.sh` / `self_test.sh` — config-vs-code checks and boundary self-tests
+
+## Sanitization note
+This is a sanitized snapshot: residential proxy pool details (IPs, ports, host names), wallet address, and credential references are removed/redacted. Identity/keystore files are not included. You must supply your own identity and network setup; see the prompt repo.

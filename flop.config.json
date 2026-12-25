@@ -1,0 +1,156 @@
+{
+  "capScreening": {
+    "minCap": 1000,
+    "minCapPosFraction": 0.5,
+    "minSamples": 10,
+    "recentChannels": 30,
+    "recent5MinCapPos": 3
+  },
+  "estOpenFeePerMultiplierX": 0.0119,
+  "faucet": {
+    "agentGrantFlop": 5,
+    "cap24hFlop": 100,
+    "minRefillSpendFlop": 0.425,
+    "refillFlop": 10
+  },
+  "hardReserveFlop": 1.5,
+  "multiTurn": {
+    "escrowFlop": 1.0,
+    "feeGateX": 50,
+    "maxTokens": 1024,
+    "minBalanceToOpen": 15,
+    "minRate": 4000,
+    "parallelRamp": [
+      1,
+      2
+    ],
+    "rampSettledPaidRequired": 2,
+    "turns": 32,
+    "windowSeconds": 14400
+  },
+  "note": "Single source for numeric rules. Scripts do NOT read this yet (conservative); check_config.sh lints script constants against it. Change here + scripts together, then run check_config.sh and self_test.sh.",
+  "reserveBufferFlop": 0.02,
+  "singleTurn": {
+    "committedCapFractionAtBalanceGte50": 0.5,
+    "escrowFlop": "dynamic max(0.55,min_escrow+0.02) cap 1.0; escrow fallback cap 2.02 when no <=1.0 candidate (review1)",
+    "feeGateX": 70,
+    "lowBalanceSingleSessionBelow": 10,
+    "maxAttempts": 10,
+    "parallelBase": 1,
+    "parallelWhileMultiturn": 1,
+    "mode": "unlock-only"
+  },
+  "updated": "2026-12-25",
+  "version": 2,
+  "voucher": {
+    "gnCoefficient": 2e-08,
+    "mintFormula": "min(escrow, G_n * 2e-8)"
+  },
+  "topFeeUnlock": {
+    "afterHoursAboveGate": 0,
+    "gateX": 70,
+    "maxFailedBurnsPer24h": 2,
+    "maxFailedBurnsPerCycle": 2,
+    "settledUnlockCounts": false,
+    "grantLandingResetsCounter": true,
+    "escrowFlop": "dynamic",
+    "parallel": 1,
+    "targetChannels": 1,
+    "note": "supplement 2026-12-25: cap counts FAILED burns only; settled unlock free; grant resets; else 100x caps claiming 20/day"
+  },
+  "refund": {
+    "maxFeeEscrowFraction": 0.5,
+    "lowBalanceExceptionBelowFlop": 1.5,
+    "lowBalanceExceptionRequiresNetPositive": true,
+    "deadlockException": "balance below open threshold + refill locked refunds when fee+tip < escrow (tip included, supp4)"
+  },
+  "rescueMode": {
+    "escrowFlop": 0.52,
+    "feeGateX": 35,
+    "maxAttempts": 1,
+    "parallel": 1,
+    "requiresRefillLocked": true,
+    "requiresNoTrackedOpenChannel": true,
+    "reserveTemporarilyFeeOnly": false,
+    "minerMinEscrowMaxFlop": 0.52,
+    "projectedFloorFlop": 0.25
+  },
+  "cycleLock": {
+    "belowBalanceFlop": 10,
+    "minMinerPaidFlop": 0.425,
+    "timeoutHours": 48,
+    "resetOn": [
+      "grantLanded",
+      "agent_spend_missing after 600s grace + 2 consecutive",
+      "48h expiry"
+    ],
+    "failedSpendBelowBalance": "stop run; opened-unsettled waits escrow refund",
+    "balanceGteBelow": "normal rules"
+  },
+  "kiyoIndex": {
+    "cacheTtlSeconds": 600,
+    "staleAfterSeconds": 1800,
+    "minNOpen": 5,
+    "vsFactorBase": 0.8,
+    "vsFactorSlope": 0.2,
+    "vsCap": 2.5,
+    "role": "sort overlay only; cap/offer/probe authoritative; endpoints never used",
+    "feeHistoryFile": "state/fee-multiplier-history.jsonl"
+  },
+  "batch1": {
+    "survivalFloor": "2*unlockCost+0.25, unlockCost=0.55+estFee+effectiveTip(~0.10@100x) (~3.93@100x); NON-unlock only",
+    "unlockFloorFlop": 0.25,
+    "tipFlop": "effective tier from state/effective-tip.json (~0.08-0.10 @100x)",
+    "unlockEscrowMinFlop": 0.55,
+    "escrowFormula": "max(0.55,min_escrow+0.02) cap 1.0; fallback min(2.02,bal-fee-tip-0.25) cheapest-first when no cheap candidate (review1 2026-12-25)",
+    "singleTurnMode": "on-demand unlock only, parallel 1, stop at cumulative minerPaid>=0.425",
+    "ranking": "reliability-first (recent paid, success>=0.95, load, min_escrow<=0.60 cheap, 8B allowed)",
+    "above70xUnlock": "direct, no 24h wait, max 2 FAILED burns/rolling 24h and per refill cycle (capacity/OfferNonceUsed/opened-unsettled count; settled unlock, zero-fee no-offer/502 do not); grant landing resets counter",
+    "burnBreaker": "balance<=5.0: 1 burn stops + 90min cooldown; balance>5.0: 2 burns stop run",
+    "spendMissingGrace": "clear cycle lock only settledAt>600s + 2 consecutive agent_spend_missing",
+    "viaAutoFallback": false,
+    "txLock": "state/tx-submit.lock around refund/forceSettle/finalize submissions",
+    "refundTipEscalation": "0.05->0.08->0.10 cap (0.15 saturates priority); timeout-unknown/Priority-too-low unthrottled"
+  },
+  "refundSafety": {
+    "tipCapFlop": 0.1,
+    "tipStepsFlop": [
+      0.05,
+      0.08,
+      0.1
+    ],
+    "eraBlocks": 256,
+    "unresolvedGuard": "finalized>deathBlock and chainNonce==recorded, or nonce advanced",
+    "unlockHoldWhileRefundTracked": false,
+    "effectiveTipFile": "state/effective-tip.json"
+  },
+  "supplement20261225": {
+    "grantVsRefund": "daily grant detection delta>=4.0 (grant5/refill>=10); refund-sized jump 0.5-4.0 does not clear pending nonce/cycle lock; poll GRANT LANDED authoritative, resets cycle+failed-burn counter",
+    "fundPriority": "balance<15: 100% minimal unlock rolling, no multi-turn (MIN_BALANCE=15); >=15 surplus multi-turn per existing 50x/survival rules",
+    "grantLoop": "grant landing clears cycle lock + failed-burn counter before fee eval; next heartbeat (or same run) attempts next minimal unlock; no new loops/frequency"
+  },
+  "supp4": {
+    "probeOrder": "cached cap screen + pre-sort, then top40 concurrent probe; gateway-empty bypass skips supply only, never cap/cooldown; probe re-sort reliability",
+    "eraBlocks": 256,
+    "eraScope": "open/forceSettle/finalize via SDK SPEND_ERA_PERIOD patch + refund era 256",
+    "refundFeeIncludesTip": true,
+    "capRecentHealth": "last5 >=3 cap>=1000",
+    "promptTopics": "8-topic research pool rotated per attempt",
+    "phase2Notes": "multi-turn 50x gate + min15 unchanged now; Phase2: measure forceSettle+finalize fee before 100x surplus line, context85%/0.95 allowance early close + turn>=2 error close, 0-receipt timeout recycle, window>3600s timeout exclusion",
+    "candidateFilter": "cheap escrow max(0.55,min_escrow+0.02) <= min(1.0, bal-floor-liveFee-tip); else fallback escrow <= min(2.02, bal-fee-tip-0.25) cheapest min_escrow first, never rescue (review1); unlock floor 0.25",
+    "rescueTrigger": "only when bal < 0.55+fee+tip+0.25 and mult<=35, escrow 0.52 last resort",
+    "capacityClassification": "capacity-full: 1h miner cooldown, not consecutive-failure count; counts in burn breaker + 24h failed-burn cap"
+  },
+  "review1": {
+    "date": "2026-12-25",
+    "escrowFallbackCapFlop": 2.02,
+    "escrowFallback": "only when no escrow<=1.0 candidate survives cap screening; escrow=min_escrow+0.02 up to min(2.02, balance-fee-tip-0.25), cheapest min_escrow first, projected>=0.25 hard, never rescue; root cause supply min_escrow tensormesh 2.0/mintfleet 1.25/flopmesh 7.5 at balance 3.6758",
+    "unlockHold": "only refund submitted this run or unresolved refund tx <1h old; tracked-but-unprofitable channel never holds (P0-1)",
+    "zeroFeeRejections": "no live signed offer / BadNonce / chain-fee refusal refund TRIED + FEE_COMMITTED_EST, no balance<10 stop (P0-2)",
+    "grantDetection": "max(BAL_AFTER-BAL_BEFORE, BAL_AFTER-PREV_BAL) >= 4.0 (P0-3)",
+    "refundSubmit": "feeCheck fee+peekTip<=balance, 1010 excluded from 6h throttle, nonce/head/tip/record inside tx lock, deathBlock never null, result recorded once inside submitTimeout (P0-4)",
+    "settledParse": "strict JSON: settled===true or settle_tx 0x or minerPaid>0 (P0-5)",
+    "multiturn": "tip from FLOP_TIP_PLANCK/effective tip in projected+survival floor; real cumulative minerPaid, no hardcoded 0.85 (P1-6.1/2)",
+    "deferred": "P1-6.3 turn>=2 cooperative close, P1-6.4 0-receipt recycle + maxDuration>3600 exclusion, P2-1 cap_history sources, P2-2 claim_direct chunked, P2-4 fee-guard env cap"
+  }
+}

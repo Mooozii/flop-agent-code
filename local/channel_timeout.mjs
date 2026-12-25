@@ -1,0 +1,374 @@
+// channel_timeout.mjs — refund a stuck Open compute channel via
+// pallet_compute_channel::timeout (buyer-called, after max-duration deadline;
+// SDK ComputeChannelChainClient.timeout wraps the same extrinsic, CLI has no
+// timeout subcommand). Added 2026-12-10: channel 0x6be1... sat Open/Locked
+// with 0.8193 FLOP escrow, miner never settled, balance <0.5 blocked both
+// spend and refill —干等不自愈.
+//
+// Usage:
+//   node channel_timeout.mjs <channelId>          submit timeout once
+//   node channel_timeout.mjs --recover            scan own Open channels past
+//                                                 openedAt+maxDuration and
+//                                                 timeout each (attempts
+//                                                 throttled via state file)
+//   append --dry-run to either: estimate fees only, never submit/record.
+// Fee-aware (2026-12-22, SAI approved): before submitting, estimate the
+// timeout-tx fee via paymentInfo (includes the live fee multiplier). If the
+// estimate exceeds the free balance, skip WITHOUT recording an attempt, so
+// the next heartbeat (~5m) rechecks and a brief low-multiplier window is
+// caught instead of being locked out by the 6h blind-retry throttle. The 6h
+// throttle now only applies after an actual affordable submission.
+// Profitability (2026-12-23, SAI approved): affordable is not enough —
+// refund only if est fee <= escrow/2 (escrow 2 @100x fee ~1.39 waits,
+// @70x fee ~0.97 refunds; escrow 1 @100x would net-negative). Exception:
+// balance <1.5 (below hard reserve, deadlock rescue) may refund when net
+// positive (fee < escrow). Deadlock extension (2026-12-25, SAI approved
+// after a 2.5 top-up landed at balance 2.64): balance below the open
+// threshold (escrow 1.0 + hard reserve 1.5 + est open fee ~0.855x the
+// timeout fee) also refunds when net positive — chained refunds can lift
+// balance over the threshold; waiting for fee <= escrow/2 just prolongs
+// the deadlock. Unprofitable skips are unrecorded like unaffordable
+// ones; escrow stays locked, recheck next heartbeat.
+// Identity: fixed keystore ../identity/keystore.json, password read from
+// ../identity/password.txt. Secrets are never printed.
+import { ApiPromise, WsProvider, Keyring } from '@polkadot/api';
+import { cryptoWaitReady } from '@polkadot/util-crypto';
+import { readFileSync, writeFileSync, existsSync, appendFileSync } from 'node:fs';
+import { withTxLock } from './tx_lock.mjs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const BASE = join(dirname(fileURLToPath(import.meta.url)), '..');
+const ADDR = JSON.parse(readFileSync(join(BASE, 'identity.json'), 'utf8')).address;
+const ATTEMPTS_FILE = join(BASE, 'state', 'channel-timeout-attempts.json');
+const RETRY_AFTER_MS = 6 * 3600 * 1000; // don't burn fees retrying a not-yet-expired channel
+
+const mode = process.argv[2];
+const DRY_RUN = process.argv.includes('--dry-run');
+if (!mode) { console.error('usage: channel_timeout.mjs <channelId>|--recover [--dry-run]'); process.exit(2); }
+
+await cryptoWaitReady();
+const keyring = new Keyring({ type: 'ed25519' });
+const pair = keyring.addFromJson(JSON.parse(readFileSync(join(BASE, 'identity', 'keystore.json'), 'utf8')));
+pair.decodePkcs8(readFileSync(join(BASE, 'identity', 'password.txt'), 'utf8').trim());
+if (pair.address !== ADDR) { console.error(`keystore address ${pair.address} != expected ${ADDR}; abort`); process.exit(2); }
+
+const provider = new WsProvider('wss://testnet.flop.network', 1000, {}, 30000);
+const api = await ApiPromise.create({ provider, noInitWarn: true });
+await api.isReady;
+
+const stateJson = (ch) => (ch.state && ch.state.toJSON ? ch.state.toJSON() : ch.state);
+const isOpen = (ch) => {
+  const s = stateJson(ch);
+  return s && typeof s === 'object' && 'open' in s;
+};
+// pendingAck: forceOpen landed but miner never acked (2026-12-10 no202,
+// escrow locked, state pendingAck). Past ackDeadline (or openedAt+maxDuration)
+// it is timeout-refundable like an expired Open channel; before that, keep
+// tracking it — never prune, or the escrow is stranded with no recovery path.
+const pendingAckDeadline = (ch) => {
+  const s = stateJson(ch);
+  if (!s || typeof s !== 'object' || !('pendingAck' in s)) return null;
+  const d = s.pendingAck && s.pendingAck.ackDeadline;
+  return typeof d === 'number' ? d : null;
+};
+const isExpired = (ch, head) => {
+  const openedAt = ch.openedAt.toNumber();
+  const maxDuration = ch.sla.maxDuration.toNumber();
+  if (isOpen(ch)) return head - openedAt > maxDuration;
+  const ackDeadline = pendingAckDeadline(ch);
+  if (ackDeadline !== null) return head > ackDeadline || head - openedAt > maxDuration;
+  return false;
+};
+
+const timeoutCall = (channelId, ch) => {
+  const isPendingAck = ch ? pendingAckDeadline(ch) !== null : false;
+  return isPendingAck ? api.tx.computeChannel.expireForceOpen(channelId) : api.tx.computeChannel.timeout(channelId);
+};
+
+// Estimate the timeout-tx fee against the current free balance.
+// Returns {fee, balance, affordable} in planck (BigInt). paymentInfo's
+// partialFee includes the live nextFeeMultiplier. On estimation failure
+// return affordable=false so we skip (and recheck next heartbeat) rather
+// than blind-submit and burn a throttled attempt.
+async function feeCheck(channelId, ch) {
+  const acct = await api.query.system.account(ADDR);
+  const balance = BigInt(acct.data.free.toString());
+  try {
+    const info = await timeoutCall(channelId, ch).paymentInfo(pair);
+    const fee = BigInt(info.partialFee.toString());
+    // REVIEW1 P0-4: affordability must include the tip the submission will
+    // actually pay — fee<=balance alone let fee 1.39+tip 0.10 through on
+    // balance 1.42, drew 1010 Inability to pay, and throttled 6h.
+    const tip = peekTip(channelId);
+    return { fee, tip, balance, affordable: fee + tip <= balance };
+  } catch (e) {
+    console.log(`  fee estimate failed (${String(e && e.message || e)}); skipping without recording attempt`);
+    return { fee: null, balance, affordable: false };
+  }
+}
+const fmt = (planck) => planck === null ? 'unknown' : (Number(planck) / 1e18).toFixed(6);
+const REFUND_MAX_FEE_ESCROW_FRACTION = 0.5;
+const HARD_RESERVE_PLANCK = 1500000000000000000n; // 1.5 FLOP
+// fee/balance/escrowPlanck are BigInt planck. Returns true if refunding
+// now is worthwhile under the profitability rule above.
+const REFILL_LOCKED = !existsSync(join(BASE, 'state', 'settled-since-grant'));
+// Supp4: fee INCLUDES tip — deadlock net-positive means fee+tip < escrow
+// (e.g. 1.39+0.10=1.49 < 2.0); near boundary tip can flip net-negative.
+const refundProfitable = (fee, balance, escrowPlanck, tip = 0n) => {
+  if (fee === null) return false;
+  const total = fee + tip;
+  if (total * 2n <= escrowPlanck) return true; // fee+tip <= escrow * 0.5
+  if (total >= escrowPlanck) return false; // net-negative never refunds
+  if (!REFILL_LOCKED) return false; // batch1: deadlock exception only when refill locked
+  if (balance < HARD_RESERVE_PLANCK) return true;
+  // deadlock: balance cannot open a new channel (escrow 1.0 + reserve 1.5
+  // + est open fee); net-positive refund is the only way out
+  const openThreshold = 2500000000000000000n + (total * 855n) / 1000n;
+  return balance < openThreshold;
+};
+// Tip escalation (batch1): zero/0.05-tip refund sat in pool >120s at 100x.
+// Retry next heartbeat with escalating tip (cap 0.10, see below); same-nonce replacement
+// needs higher priority. Timeout-unknown / Priority-too-low never throttle.
+const TIP_FILE = join(BASE, 'state', 'refund-tip.json');
+// SAFETY 2026-12-25: tip cap 0.10. At fee 1.392 (100x) tip 0.15 saturated
+// tx priority at u64 max (18446744073709551615 vs same), so same-nonce
+// replacement became impossible. Escalate 0.05 -> 0.08 -> 0.10 max.
+const TIP_STEPS = [50000000000000000n, 80000000000000000n, 100000000000000000n];
+const peekTip = (channelId) => { // tip next submission would use, no increment
+  let d = {}; try { d = JSON.parse(readFileSync(TIP_FILE, 'utf8')); } catch {}
+  return TIP_STEPS[Math.min((d[channelId] || 0) + 1, TIP_STEPS.length) - 1];
+};
+const nextTip = (channelId) => {
+  let d = {}; try { d = JSON.parse(readFileSync(TIP_FILE, 'utf8')); } catch {}
+  const n = Math.min((d[channelId] || 0) + 1, TIP_STEPS.length);
+  d[channelId] = n; writeFileSync(TIP_FILE, JSON.stringify(d));
+  return TIP_STEPS[n - 1];
+};
+const recordEffectiveTip = (tip) => {
+  try { writeFileSync(join(BASE, 'state', 'effective-tip.json'), JSON.stringify({ tipPlanck: tip.toString(), ts: new Date().toISOString(), source: 'timeout-refund-landed' })); } catch {}
+};
+// SAFETY 2026-12-25 unresolved-tx guard: parse tx-submissions.jsonl; a
+// submission is unresolved if its result was timeout-unknown (may still
+// land) or no result recorded. Definitive non-landing: Priority-too-low,
+// ancient birth block, dispatch error. Before any new refund submission
+// (any channel, same account nonce space): if unresolved exists, only
+// proceed when finalized head > deathBlock AND on-chain account nonce ==
+// recorded nonce (old tx provably dead), or nonce advanced (landed/
+// replaced -> caller rechecks channel state). Otherwise skip this run.
+const unresolvedSubmissions = () => {
+  const f = join(BASE, 'state', 'tx-submissions.jsonl');
+  if (!existsSync(f)) return [];
+  const subs = [];
+  for (const line of readFileSync(f, 'utf8').split('\n').filter(Boolean)) {
+    let r; try { r = JSON.parse(line); } catch { continue; }
+    if (r.purpose === 'timeout-refund') subs.push({ ...r, result: null });
+    else if (r.purpose === 'timeout-refund-result') {
+      const sub = [...subs].reverse().find((x) => x.channelId === r.channelId && !x.result);
+      if (sub) sub.result = r;
+    }
+  }
+  return subs.filter((x) => !x.result || (x.result.error && x.result.error.includes('timeout waiting for inclusion')));
+};
+async function unresolvedGuard() {
+  const un = unresolvedSubmissions();
+  if (!un.length) return { ok: true };
+  const acct = await api.query.system.account(ADDR);
+  const chainNonce = Number(acct.nonce.toString());
+  const finHead = (await api.rpc.chain.getFinalizedHead());
+  const finNum = (await api.rpc.chain.getHeader(finHead)).number.toNumber();
+  for (const u of un) {
+    const recNonce = Number(u.accountNonce);
+    if (Number.isFinite(recNonce) && chainNonce > recNonce) continue; // landed or replaced; channel-state check decides
+    // REVIEW1 P0-4: legacy records may carry deathBlock:null (head read
+    // failed pre-fix); derive from birthBlock, else fall back to age —
+    // era 256 blocks (~512s) means a >1h-old tx with un-advanced nonce
+    // can never land. Null must not block refunds forever.
+    const death = u.deathBlock || (u.birthBlock ? u.birthBlock + 256 : null);
+    if (death && finNum > death && chainNonce === recNonce) continue; // provably dead
+    if (!death && chainNonce === recNonce && u.ts && Date.now() - Date.parse(u.ts) > 3600e3) continue; // era long expired
+    return { ok: false, reason: `unresolved refund tx channel=${u.channelId} nonce=${u.accountNonce} deathBlock=${u.deathBlock} finalized=${finNum} chainNonce=${chainNonce}; waiting, no new submission (double-on-chain guard)` };
+  }
+  return { ok: true };
+}
+const recordSubmission = (rec) => {
+  try { appendFileSync(join(BASE, 'state', 'tx-submissions.jsonl'), JSON.stringify({ ts: new Date().toISOString(), ...rec }) + '\n'); } catch {}
+};
+
+// Attempts file values: legacy = bare timestamp (pre-2026-12-22 blind
+// attempts, mostly unaffordable-fee failures); new = {ts, affordable:true}
+// recorded only on actual submission. Throttle applies only to new-format
+// records, so a legacy blind failure cannot block a now-affordable refund.
+const throttled = (attempts, channelId) => {
+  const last = attempts[channelId];
+  return !!(last && typeof last === 'object' && last.affordable && Date.now() - last.ts < RETRY_AFTER_MS);
+};
+const recordAttempt = (attempts, channelId) => {
+  attempts[channelId] = { ts: Date.now(), affordable: true };
+  writeFileSync(ATTEMPTS_FILE, JSON.stringify(attempts, null, 2));
+};
+
+// Open+expired -> timeout; pendingAck past ackDeadline -> expireForceOpen
+// (timeout on pendingAck is rejected BadState, verified 2026-12-10).
+async function submitTimeout(channelId, ch) {
+  // REVIEW1 P0-4: guard, nonce/head reads, tip escalation and the
+  // submission record all happen INSIDE the tx lock. Pre-fix they ran
+  // before it: a nonce read could go stale while waiting for the lock, a
+  // lock timeout left a submission record with no result (unresolvedGuard
+  // then blocked refunds for 256 blocks), and a failed head read wrote
+  // deathBlock:null which blocked refunds forever. Unreadable nonce/head
+  // now aborts with NO record written. The result record is written here
+  // exactly once (finally), never by callers.
+  let recorded = false;
+  let result = null;
+  try {
+    result = await withTxLock('timeout-refund', async () => {
+      const guard = await unresolvedGuard();
+      if (!guard.ok) { console.log('  ' + guard.reason); return { ok: false, channelId, error: 'unresolved-guard: ' + guard.reason, guarded: true }; }
+      const call = timeoutCall(channelId, ch);
+      // SAFETY 2026-12-25: explicit on-chain nonce (accountNextIndex is
+      // pool-aware and flipped 529->528->529 across attempts) and era 256
+      // blocks (default 64 @ ~2s/block expired during pool wait -> ancient
+      // birth block rejection).
+      const ERA_BLOCKS = 256;
+      let nonce = null, headNow = null;
+      try { nonce = Number((await api.query.system.account(ADDR)).nonce.toString()); headNow = (await api.rpc.chain.getHeader()).number.toNumber(); } catch {}
+      if (!Number.isFinite(nonce) || !headNow) {
+        return { ok: false, channelId, error: 'nonce/head unreadable; aborted before submission, no record written', guarded: true };
+      }
+      const tip = nextTip(channelId);
+      recordSubmission({ purpose: 'timeout-refund', channelId, tipPlanck: tip.toString(), accountNonce: nonce, birthBlock: headNow, deathBlock: headNow + ERA_BLOCKS });
+      recorded = true;
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = (r) => { if (!done) { done = true; if (r.ok) recordEffectiveTip(tip); resolve(r); } };
+    call.signAndSend(pair, { tip, nonce, era: ERA_BLOCKS }, ({ status, txHash, dispatchError, events }) => {
+      if (dispatchError) {
+        let msg = dispatchError.toString();
+        if (dispatchError.isModule) {
+          try { const m = api.registry.findMetaError(dispatchError.asModule); msg = `${m.section}.${m.name}: ${m.docs.join(' ')}`; } catch (_) {}
+        }
+        finish({ ok: false, channelId, txHash: txHash.toHex(), error: msg });
+      } else if (status.isInBlock || status.isFinalized) {
+        const evs = events.map(({ event }) => ({
+          section: event.section, method: event.method,
+          data: event.data.toJSON ? event.data.toJSON() : String(event.data),
+        }));
+        const refunded = evs.find((e) => e.method === 'TimedOutRefunded' || e.method === 'ForceOpenExpired');
+        finish({ ok: !!refunded, channelId, txHash: txHash.toHex(), block: status.isInBlock ? status.asInBlock.toHex() : status.asFinalized.toHex(), events: evs });
+      }
+    }).catch((e) => finish({ ok: false, channelId, error: String(e && e.message || e) }));
+        setTimeout(() => finish({ ok: false, channelId, error: 'timeout waiting for inclusion (120s)' }), 120000);
+      });
+    });
+  } catch (e) {
+    // Lock acquisition failed before any submission: no record was
+    // written, so no result record either (an orphan result could pair
+    // with an older unresolved submission and wrongly clear it).
+    result = { ok: false, channelId, error: String(e && e.message || e), guarded: true };
+  } finally {
+    if (recorded && result) {
+      recordSubmission({ purpose: 'timeout-refund-result', channelId, ok: result.ok, txHash: result.txHash || null, error: result.error || null });
+    }
+  }
+  return result;
+}
+
+try {
+  const head = (await api.rpc.chain.getHeader()).number.toNumber();
+  if (mode === '--recover') {
+    // Tracked-ids only: full channels.entries() scan and CLI channel list both
+    // timed out (>120-180s) on 2026-12-10, so daily_run.sh records every
+    // channel id seen at open time in state/open-channels.txt and we query
+    // just those. Closed/not-found ids are pruned.
+    const TRACK_FILE = join(BASE, 'state', 'open-channels.txt');
+    let attempts = {};
+    if (existsSync(ATTEMPTS_FILE)) { try { attempts = JSON.parse(readFileSync(ATTEMPTS_FILE, 'utf8')); } catch (_) {} }
+    const ids = existsSync(TRACK_FILE)
+      ? [...new Set(readFileSync(TRACK_FILE, 'utf8').split('\n').map((s) => s.trim()).filter(Boolean))]
+      : [];
+    // Multi-turn exclusion (2026-12-18): never timeout-refund multi-turn
+    // channels — settle-watch forceSettles them; heartbeat timeout voided
+    // the 2026-12-18 test mint. Defense in depth: runner never tracks them.
+    const MT_FILE = join(BASE, 'state', 'multiturn', 'channels.json');
+    let mtIds = new Set();
+    if (existsSync(MT_FILE)) { try { mtIds = new Set(JSON.parse(readFileSync(MT_FILE, 'utf8')).map((c) => c.channelId).filter(Boolean)); } catch (_) {} }
+    const filtered = ids.filter((id) => !mtIds.has(id));
+    if (filtered.length !== ids.length) console.log(`excluded ${ids.length - filtered.length} multi-turn channel(s) from timeout recovery`);
+    ids.length = 0; ids.push(...filtered);
+    const keep = [];
+    let acted = 0;
+    for (const channelId of ids) {
+      const chOpt = await api.query.computeChannel.channels(channelId);
+      if (!chOpt || chOpt.isNone) { console.log(`tracked channel ${channelId} not found on chain; pruning`); continue; }
+      const ch = chOpt.unwrap ? chOpt.unwrap() : chOpt;
+      if (ch.agent.toString() !== ADDR) { console.log(`tracked channel ${channelId} not ours; pruning`); continue; }
+      const ackDeadline = pendingAckDeadline(ch);
+      if (!isOpen(ch) && ackDeadline === null) { console.log(`tracked channel ${channelId} no longer open/pendingAck (state=${JSON.stringify(ch.state.toJSON())}); pruning`);
+        // refund landed (possibly after timeout-unknown): record its tip as effective
+        try { const all = readFileSync(join(BASE, 'state', 'tx-submissions.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); const rejected = new Set(); let pending = null; const landed = []; for (const r of all) { if (r.purpose === 'timeout-refund' && r.channelId === channelId) pending = r; else if (r.purpose === 'timeout-refund-result' && r.channelId === channelId && pending) { if (r.ok || (r.error && r.error.includes('timeout waiting'))) landed.push(pending); pending = null; } } const last = landed[landed.length - 1]; if (last && last.tipPlanck) recordEffectiveTip(BigInt(last.tipPlanck)); } catch {}
+        continue; }
+      const openedAt = ch.openedAt.toNumber();
+      const maxDuration = ch.sla.maxDuration.toNumber();
+      const escrow = Number(BigInt(ch.escrow.toString())) / 1e18;
+      console.log(`${ackDeadline !== null ? 'pendingAck' : 'open'} channel ${channelId} miner=${ch.miner.toString()} escrow=${escrow} openedAt=${openedAt} maxDuration=${maxDuration}${ackDeadline !== null ? ` ackDeadline=${ackDeadline}` : ''} head=${head} ageBlocks=${head - openedAt}`);
+      if (!isExpired(ch, head)) { console.log('  not expired yet; leaving it'); keep.push(channelId); continue; }
+      const fc = await feeCheck(channelId, ch);
+      console.log(`  fee estimate=${fmt(fc.fee)} tip=${fmt(fc.tip ?? null)} FLOP balance=${fmt(fc.balance)} affordable=${fc.affordable} (fee+tip<=balance)`);
+      if (!fc.affordable) { console.log('  timeout fee unaffordable; skipping without recording attempt (recheck next heartbeat)'); keep.push(channelId); continue; }
+      if (!refundProfitable(fc.fee, fc.balance, BigInt(ch.escrow.toString()), peekTip(channelId))) { console.log(`  timeout fee ${fmt(fc.fee)} > escrow/2 (${(escrow / 2).toFixed(6)}); unprofitable now, skipping without recording attempt (recheck next heartbeat)`); keep.push(channelId); continue; }
+      if (throttled(attempts, channelId)) { console.log('  affordable timeout attempted recently; throttled'); keep.push(channelId); continue; }
+      if (DRY_RUN) { console.log('  dry-run: would submit timeout now'); keep.push(channelId); continue; }
+      const r = await submitTimeout(channelId, ch);
+      console.log('  timeout result:', JSON.stringify(r));
+      if (!r.guarded) acted++; // REVIEW1 P0-1: acted = actually submitted
+      // record throttle only when tx actually landed or was dispatched;
+      // Priority-too-low / 1010 Inability to pay = never entered pool,
+      // must not throttle 6h (REVIEW1 P0-4). Result record is written
+      // inside submitTimeout exactly once.
+      if (!r.guarded && !(r.error && (r.error.includes('Priority is too low') || r.error.includes('timeout waiting for inclusion') || r.error.includes('ancient birth block') || r.error.includes('1010') || r.error.includes('Inability to pay')))) recordAttempt(attempts, channelId);
+      if (!r.ok) keep.push(channelId);
+      if (r.guarded) continue; // no submission made; still inspect/prune other tracked channels
+      // one timeout submission per recover run; remaining channels stay
+      // tracked for next heartbeat (same-nonce collision otherwise)
+      for (const rest of ids.slice(ids.indexOf(channelId) + 1)) keep.push(rest);
+      break;
+    }
+    writeFileSync(TRACK_FILE, keep.length ? keep.join('\n') + '\n' : '');
+    console.log(`recover done: ${acted} timeout submitted, ${keep.length} still tracked, head=${head}`);
+  } else {
+    const channelId = mode;
+    const ch = await api.query.computeChannel.channels(channelId);
+    if (!ch || ch.isNone) { console.log(JSON.stringify({ ok: false, channelId, error: 'channel not found (already closed?)' })); }
+    else {
+      const c = ch.unwrap ? ch.unwrap() : ch;
+      const state = c.state.toJSON ? c.state.toJSON() : c.state;
+      console.log(`channel ${channelId} agent=${c.agent.toString()} miner=${c.miner.toString()} escrow=${Number(BigInt(c.escrow.toString())) / 1e18} openedAt=${c.openedAt.toNumber()} maxDuration=${c.sla.maxDuration.toNumber()} head=${head} state=${JSON.stringify(state)}`);
+      if (c.agent.toString() !== ADDR) console.log(JSON.stringify({ ok: false, channelId, error: 'not our channel; abort' }));
+      else if (!isExpired(c, head)) console.log(JSON.stringify({ ok: false, channelId, error: 'not expired open/pendingAck; no timeout submitted', state }));
+      else {
+        const fc = await feeCheck(channelId, c);
+        console.log(`fee estimate=${fmt(fc.fee)} tip=${fmt(fc.tip ?? null)} FLOP balance=${fmt(fc.balance)} affordable=${fc.affordable} (fee+tip<=balance)`);
+        if (!fc.affordable) console.log(JSON.stringify({ ok: false, channelId, skipped: 'timeout fee unaffordable; no attempt recorded' }));
+        else if (!refundProfitable(fc.fee, fc.balance, BigInt(c.escrow.toString()), peekTip(channelId))) console.log(JSON.stringify({ ok: false, channelId, skipped: 'timeout fee > escrow/2; unprofitable now, no attempt recorded' }));
+        else if (DRY_RUN) console.log(JSON.stringify({ ok: false, channelId, skipped: 'dry-run; would submit timeout now' }));
+        else {
+          const r = await submitTimeout(channelId, c);
+          console.log(JSON.stringify(r));
+          // record attempt so --recover throttles retries of the same channel
+          // (never for guarded/no-submission or pool-rejection errors)
+          if (!r.guarded && !(r.error && (r.error.includes('Priority is too low') || r.error.includes('timeout waiting for inclusion') || r.error.includes('ancient birth block') || r.error.includes('1010') || r.error.includes('Inability to pay')))) {
+            let attempts = {};
+            if (existsSync(ATTEMPTS_FILE)) { try { attempts = JSON.parse(readFileSync(ATTEMPTS_FILE, 'utf8')); } catch (_) {} }
+            recordAttempt(attempts, channelId);
+          }
+        }
+      }
+    }
+  }
+  const bal = await api.query.system.account(ADDR);
+  console.log(`balance free=${Number(BigInt(bal.data.free.toString())) / 1e18} reserved=${Number(BigInt(bal.data.reserved.toString())) / 1e18}`);
+} finally {
+  await api.disconnect();
+}
+process.exit(0);
