@@ -31,7 +31,8 @@
 // ones; escrow stays locked, recheck next heartbeat.
 // Identity: fixed keystore ../identity/keystore.json, password read from
 // ../identity/password.txt. Secrets are never printed.
-import { ApiPromise, WsProvider, Keyring } from '@polkadot/api';
+import { Keyring } from '@polkadot/api';
+import { connectApi } from './rpc_failover.mjs'; // Batch A: genesis-verified backup RPC failover
 import { cryptoWaitReady } from '@polkadot/util-crypto';
 import { readFileSync, writeFileSync, existsSync, appendFileSync } from 'node:fs';
 import { withTxLock } from './tx_lock.mjs';
@@ -53,9 +54,9 @@ const pair = keyring.addFromJson(JSON.parse(readFileSync(join(BASE, 'identity', 
 pair.decodePkcs8(readFileSync(join(BASE, 'identity', 'password.txt'), 'utf8').trim());
 if (pair.address !== ADDR) { console.error(`keystore address ${pair.address} != expected ${ADDR}; abort`); process.exit(2); }
 
-const provider = new WsProvider('wss://testnet.flop.network', 1000, {}, 30000);
-const api = await ApiPromise.create({ provider, noInitWarn: true });
-await api.isReady;
+const _conn = await connectApi({ onSkip: (ep, e) => console.error(`rpc skip ${ep}: ${String(e && e.message || e).slice(0, 120)}`) });
+const api = _conn.api;
+console.error(`rpc endpoint ${_conn.endpoint} genesis-verified head ${_conn.head}`);
 
 const stateJson = (ch) => (ch.state && ch.state.toJSON ? ch.state.toJSON() : ch.state);
 const isOpen = (ch) => {

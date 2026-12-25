@@ -10,7 +10,8 @@ Companion prompt (for cold-starting an agent to build this setup): https://githu
 - `multiturn_run.mjs` — multi-turn long-session mint engine with settle-watch
 - `local/channel_timeout.mjs` — timeout refund with fee/tip estimation and anti-double-submit guard
 - `local/tx_lock.mjs` — wallet transaction mutex
-- `local/fee_check.mjs` — fee multiplier reader
+- `local/fee_check.mjs` — fee multiplier + paymentInfo actual open-fee reader
+- `local/rpc_failover.mjs` — backup WSS RPC failover with per-endpoint genesis verification
 - `local/cap_history.py` — miner capacity-history screening cache
 - `local/kiyo_index.py` — third-party miner ranking overlay (untrusted, ranking only)
 - `local/miner_probe.py` — miner readiness probe
@@ -20,3 +21,5 @@ Companion prompt (for cold-starting an agent to build this setup): https://githu
 
 ## Sanitization note
 This is a sanitized snapshot: residential proxy pool details (IPs, ports, host names), wallet address, and credential references are removed/redacted. Identity/keystore files are not included. You must supply your own identity and network setup; see the prompt repo.
+
+Updated 2026-12-25: Batch A + review fixes (RPC failover, probe shuffle, cap fleet filter, zombie-202 nonce rotation, inclusion-fate classification, escrow fallback, strict settled parse).

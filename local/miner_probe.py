@@ -11,14 +11,29 @@ settlement (lastSettledMin<=30), success24h desc, cheapest min_escrow.
 Usage: miner_probe.py <candidates.json> [top_n]
 Read-only: no keystore, no transactions.
 """
-import json, os, sys, urllib.request
+import json, os, random, sys, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 path = sys.argv[1]
 top_n = int(sys.argv[2]) if len(sys.argv) > 2 else 15
 cands = json.load(open(path))
 
+GENESIS = "918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800"
+_B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+def ss58_pubkey(addr):
+    # SS58 (format 42): 1 prefix byte + 32 pubkey + 2 checksum; base58 decode.
+    try:
+        n = 0
+        for ch in addr: n = n * 58 + _B58.index(ch)
+        raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+        raw = b"\x00" * (len(addr) - len(addr.lstrip("1"))) + raw
+        return raw[1:33].hex() if len(raw) >= 35 else None
+    except Exception:
+        return None
 def probe(c):
+    # Batch A: ready AND info-proof genesis_hash == testnet genesis AND
+    # account_id == candidate miner pubkey (third-party sources like
+    # hayesfloptribe must not redirect escrow to a different account).
     try:
         req = urllib.request.Request(
             c["endpoint"].rstrip("/") + "/session/info-proof",
@@ -27,7 +42,14 @@ def probe(c):
         )
         with urllib.request.urlopen(req, timeout=6) as r:
             j = json.load(r)
-        return j.get("ready") is True
+        if j.get("ready") is not True: return False
+        gh = str(j.get("genesis_hash") or "").lower().removeprefix("0x")
+        if gh != GENESIS: return False
+        acct = str(j.get("account_id") or "").lower().removeprefix("0x")
+        want = ss58_pubkey(c.get("miner") or "") or str(c.get("account_id") or "").lower().removeprefix("0x")
+        if want and acct != want: return False
+        if not acct: return False
+        return True
     except Exception:
         return False
 
@@ -60,6 +82,30 @@ def key(c):
             c.get("min_escrow") or 999)
 
 head.sort(key=key)
+# Batch A spreadLeaders: shuffle the head same-tier group (ready +
+# recent<=30m + reliable>=0.95 + cheap<=0.60; at least top 6-8 when
+# available) so every agent does not stampede the #1 miner into
+# capacity-full/OfferNonceUsed burns. Tier order beyond head preserved;
+# fallback tier (cheapest-first) is NOT shuffled. Seed via
+# FLOP_PROBE_SEED for deterministic tests.
+def _tier(c):
+    lsm = c.get("last_settled_min")
+    recent = isinstance(lsm, (int, float)) and lsm <= 30
+    sr = c.get("kiyo_success") if isinstance(c.get("kiyo_success"), (int, float)) and (c.get("kiyo_n_open") or 0) >= 5 else (c.get("success_rate") if isinstance(c.get("success_rate"), (int, float)) else 0.5)
+    return bool(c.get("ready")) and recent and sr >= 0.95 and (c.get("min_escrow") or 999) <= 0.60 and not c.get("fallback")
+_seed = os.environ.get("FLOP_PROBE_SEED")
+_rng = random.Random(int(_seed)) if _seed else random.Random()
+_head_n = 0
+for c in head:
+    if _tier(c): _head_n += 1
+    else: break
+_shuffle_n = min(len(head), max(_head_n, 8)) if head and not head[0].get("fallback") else 0
+# only extend to 6-8 within the same ready/non-fallback prefix
+while _shuffle_n > _head_n and _shuffle_n > 0 and (head[_shuffle_n-1].get("fallback") or not head[_shuffle_n-1].get("ready")):
+    _shuffle_n -= 1
+if _shuffle_n >= 2:
+    _grp = head[:_shuffle_n]; _rng.shuffle(_grp); head[:_shuffle_n] = _grp
+    print(f"probe spreadLeaders: shuffled head {_shuffle_n} (same-tier {_head_n})")
 out = head
 json.dump(out, open(path, "w"), indent=2)
 print(f"probe: {len(out)}/{len(cands)} candidates ready (info-proof); not-ready dropped")

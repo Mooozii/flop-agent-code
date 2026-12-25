@@ -33,6 +33,16 @@ const msg = `flop-faucet-agent/v1|${pub.genesis}|${pub.address}|${nonce}`;
 const sig = u.ed25519Sign(new TextEncoder().encode(msg), pair);
 const sigHex = '0x' + Buffer.from(sig).toString('hex');
 const body = JSON.stringify({ address: pub.address, nonce, signature: sigHex, async: true }); // async receipt queue (live 2026-12-09, /chain asyncClaims:true)
+
+// Batch A zombie-202 classification: bare502 = HTTP 502 with no structured
+// faucet reason/status (gateway dropped it); acceptedPending = 202 pending
+// receipt accepted. poll_claim.sh tracks these per nonce and rotates ONLY
+// after >30min accepted + >=5 bare502 + no pending/paid since + balance
+// not increased. faucet_busy (not forwarded) is never bare502.
+const zombieFlags = (httpStatus, parsed) => ({
+  bare502: httpStatus === 502 && !(parsed && (parsed.reason || parsed.status || parsed.code)),
+  acceptedPending: httpStatus === 202 && !!(parsed && (parsed.receipt || parsed.status === 'pending')),
+});
 const family = [4,6].includes(Number(process.argv[3])) ? Number(process.argv[3]) : undefined;
 const quick = process.env.FLOP_CLAIM_QUICK === '1';
 // JP-home residential line (2026-12-16): argv[3]='residential' routes the same
@@ -185,7 +195,7 @@ if (process.argv[3] === 'residential' || process.argv[3] === 'residential-probe'
       console.log(JSON.stringify({ probe: true, ok: !!parsed.ip, port: socksPort, label: poolLabel, exit: parsed.ip || null, expectedExit: poolExit, httpStatus }));
       process.exit(0);
     }
-    const out = { httpStatus, nonce, address: pub.address, line: 'residential', residentialPort: socksPort, residentialLabel: poolLabel, residentialExit: poolExit, ...parsed };
+    const out = { httpStatus, nonce, address: pub.address, line: 'residential', residentialPort: socksPort, residentialLabel: poolLabel, residentialExit: poolExit, ...parsed, ...zombieFlags(httpStatus, parsed) };
     delete out.signature; delete out.receipt;
     console.log(JSON.stringify(out, null, 2));
     const stateDir = path.join(home, 'workspace/flop-testnet/state');
@@ -225,7 +235,7 @@ const req = https.request('https://faucet.flop.network/v1/testnet/agent-claims',
       }
     }
     // Do not print signature/receipt; print outcome fields only.
-    const out = { httpStatus: res.statusCode, nonce, address: pub.address, ...parsed };
+    const out = { httpStatus: res.statusCode, nonce, address: pub.address, ...parsed, ...zombieFlags(res.statusCode, parsed) };
     delete out.signature; delete out.receipt;
     console.log(JSON.stringify(out, null, 2));
     const stateDir = path.join(home, 'workspace/flop-testnet/state');

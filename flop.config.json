@@ -152,5 +152,46 @@
     "settledParse": "strict JSON: settled===true or settle_tx 0x or minerPaid>0 (P0-5)",
     "multiturn": "tip from FLOP_TIP_PLANCK/effective tip in projected+survival floor; real cumulative minerPaid, no hardcoded 0.85 (P1-6.1/2)",
     "deferred": "P1-6.3 turn>=2 cooperative close, P1-6.4 0-receipt recycle + maxDuration>3600 exclusion, P2-1 cap_history sources, P2-2 claim_direct chunked, P2-4 fee-guard env cap"
+  },
+  "batchA": {
+    "date": "2026-12-25",
+    "rpcFailover": {
+      "endpoints": [
+        "wss://testnet.flop.network",
+        "wss://flop-testnet-rpc.publicnode.com",
+        "wss://flop-testnet-rpc.rubynodes.io"
+      ],
+      "genesis": "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800",
+      "helper": "local/rpc_failover.mjs genesis-verified per endpoint, 12s timeout; wired fee_check/channel_timeout/multiturn; local signing only",
+      "liveTest20261225": "all 3 connect, genesis match; heads 1971287/1971300/1971308, latency 3.8s/5.6s/11.5s"
+    },
+    "spreadLeaders": "miner_probe shuffles head same-tier (ready+recent<=30+reliable>=0.95+cheap<=0.60, at least top 6-8) after final sort; fallback cheapest-first not shuffled; FLOP_PROBE_SEED deterministic; info-proof genesis+account_id verified for every candidate",
+    "samePriceFleetFilter": {
+      "band": [
+        0.8,
+        1.25
+      ],
+      "miner": "last3 same-price >=2 dropped (cap=0, open/refunded) exclude",
+      "fleet": "last10 >=6 dropped exclude; fleet=gc-#.tensormesh.app / sslip same-IP / registrable domain",
+      "missingData": "pass + log, never zero pool; cap_ok unchanged fail-closed",
+      "sources": "ep-trackingport top300 settled24h + vibeman-guide + hayesfloptribe ep-hayes.json (third-party candidates only, source marked, info-proof genesis+account downstream)"
+    },
+    "zombie202": {
+      "rotateOnlyIf": "accepted pending >1800s AND >=5 bare HTTP 502 AND no pending/paid since streak AND balance known not increased",
+      "neverOn": "faucet_busy not-forwarded",
+      "state": "state/zombie-202.json; claim_direct emits bare502/acceptedPending flags, poll_claim decides"
+    },
+    "unlockPrompt": "/no_think suffix; max_tokens 1024 unchanged",
+    "actualOpenFee": {
+      "measured20261225@100x": {
+        "openChannelWithOffer": 1.1665,
+        "openChannel": 0.9431,
+        "forceOpen": 0.8511,
+        "conservative": 1.19
+      },
+      "adopt": "actual*1.01 when fresh<600s, mult matches, ratio[0.7,1.3]; else conservative mult*0.0119; tip+0.02+0.25 floor separate"
+    },
+    "inclusionFate": "timeout waiting for inclusion / era expired / ancient birth / State already discarded = zero-fee: no cooldown, TRIED+FEE_COMMITTED_EST refunded, not failed burn; capacity/OfferNonceUsed/opened-unsettled remain burn class",
+    "deferred": "Batch B/C untouched; no GitHub push"
   }
 }

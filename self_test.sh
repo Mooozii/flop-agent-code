@@ -103,6 +103,32 @@ def kiyo_score(model_b, sr, kiyo_success, vs, n_open):
         eff = kiyo_success
         if vs is not None: factor = k['vsFactorBase'] + k['vsFactorSlope'] * min(vs, k['vsCap'])
     return model_b * eff * factor
+# Batch A mirrors
+import re as _re
+def inclusion_fate(msg):
+    return bool(_re.search(r'timeout waiting for inclusion|era (expired|exhausted)|ancient birth|State already discarded', msg, _re.I))
+def zombie_rotate(accepted_age_s, bare502, balance, balance_at_accept, busy=False):
+    if busy: return False
+    return accepted_age_s > 1800 and bare502 >= 5 and balance is not None and balance_at_accept is not None and balance <= balance_at_accept + 0.01
+def price_ok_mirror(recent, escrow, fleet_rows=None):
+    if not recent: return True
+    def dropped(rows, n):
+        band=[r for r in rows if 0.8*escrow<=r['escrow']<=1.25*escrow][:n]
+        return len(band), sum(1 for r in band if r['cap']==0 and r['status'] in ('open','refunded'))
+    n,d=dropped(recent,3)
+    if n>=2 and d>=2: return False
+    if fleet_rows:
+        n,d=dropped(fleet_rows,10)
+        if n>=6 and d>=6: return False
+    return True
+def actual_fee_adopt(actual, cons, age_s, mult_match=True):
+    if age_s<600 and mult_match and cons>0 and 0.7<=actual/cons<=1.3: return round(actual*1.01,4)
+    return cons
+def shuffle_head(items, head_n, seed):
+    import random
+    n=min(len(items), max(head_n,8)); grp=items[:n]; random.Random(seed).shuffle(grp)
+    return grp+items[n:]
+
 cases = [
     ('bal5 @70x single opens (newcomer grant)', single_open(5, 70), True),
     ('bal3.3 @70x single holds', single_open(3.3, 70), False),
@@ -223,6 +249,27 @@ cases = [
     ('review1 fallback projected floor 0.25 hard', escrow_tier(2.0, 3.68, 1.19, 0.10)[1] <= 3.68 - 1.19 - 0.10 - 0.25, True),
     ('review1 rescue never fallback', escrow_tier(2.0, 3.68, 1.19, 0.10, rescue=True)[0], None),
     ('review1 multiturn survival floor tip0.10 @100x 3.93', round(survival_floor(100), 2), 3.93),
+    ('batchA inclusion timeout waiting zero-fee', inclusion_fate('error: timeout waiting for inclusion'), True),
+    ('batchA inclusion era expired zero-fee', inclusion_fate('Transaction era expired'), True),
+    ('batchA inclusion State already discarded zero-fee', inclusion_fate('State already discarded'), True),
+    ('batchA capacity not inclusion-fate', inclusion_fate('MinerCapacityFullyReserved'), False),
+    ('batchA OfferNonceUsed not inclusion-fate', inclusion_fate('OfferNonceUsed'), False),
+    ('batchA zombie rotate all conditions', zombie_rotate(1900,5,3.67,3.67), True),
+    ('batchA zombie no rotate <30min', zombie_rotate(1700,9,3.67,3.67), False),
+    ('batchA zombie no rotate <5 bare502', zombie_rotate(3600,4,3.67,3.67), False),
+    ('batchA zombie no rotate balance increased', zombie_rotate(3600,9,8.67,3.67), False),
+    ('batchA zombie no rotate unknown balance', zombie_rotate(3600,9,None,3.67), False),
+    ('batchA zombie never on faucet_busy', zombie_rotate(3600,9,3.67,3.67,busy=True), False),
+    ('batchA price miner 2of3 dropped excluded', price_ok_mirror([{'escrow':0.57,'cap':0,'status':'open'},{'escrow':0.55,'cap':0,'status':'refunded'},{'escrow':0.6,'cap':5000,'status':'settled'}],0.57), False),
+    ('batchA price miner 1of3 dropped passes', price_ok_mirror([{'escrow':0.57,'cap':0,'status':'open'},{'escrow':0.55,'cap':5000,'status':'settled'}],0.57), True),
+    ('batchA price out-of-band drops ignored', price_ok_mirror([{'escrow':5.0,'cap':0,'status':'open'}]*3,0.57), True),
+    ('batchA price missing data passes', price_ok_mirror(None,0.57), True),
+    ('batchA price fleet 6of10 dropped excluded', price_ok_mirror([{'escrow':0.57,'cap':5000,'status':'settled'}],0.57,[{'escrow':0.57,'cap':0,'status':'open'}]*6+[{'escrow':0.57,'cap':5000,'status':'settled'}]*4), False),
+    ('batchA actual fee adopt 1.1665*1.01', actual_fee_adopt(1.1665,1.19,60), 1.1782),
+    ('batchA actual fee stale keeps conservative', actual_fee_adopt(1.1665,1.19,900), 1.19),
+    ('batchA actual fee insane ratio distrusted', actual_fee_adopt(0.10,1.19,60), 1.19),
+    ('batchA shuffle preserves tail tier order', shuffle_head(list(range(12)),3,42)[8:], [8,9,10,11]),
+    ('batchA shuffle is permutation of head', sorted(shuffle_head(list(range(12)),3,42)[:8]), list(range(8))),
 ]
 bad = 0
 for name, got, want in cases:

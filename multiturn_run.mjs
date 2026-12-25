@@ -16,6 +16,7 @@ import { Keyring } from "./local/node_modules/@polkadot/keyring/index.js";
 import { cryptoWaitReady } from "./local/node_modules/@polkadot/util-crypto/index.js";
 import * as sdk from "./local/node_modules/@flop-labs/sdk/dist/index.js";
 import { withTxLock } from "./local/tx_lock.mjs";
+import { connectSdkClient } from "./local/rpc_failover.mjs"; // Batch A: genesis-verified backup RPC failover
 
 const cc = sdk.computeChannel;
 const BASE = "/home/hatch/workspace/flop-testnet";
@@ -55,7 +56,8 @@ async function connect() {
   const ks = JSON.parse(readFileSync(`${BASE}/identity/keystore.json`, "utf8"));
   const pair = new Keyring({ type: ks.encoding?.content?.[1] ?? "ed25519", ss58Format: 42 }).addFromJson(ks);
   pair.decodePkcs8(pw);
-  const client = await sdk.FlopClient.createWithKeypair("wss://testnet.flop.network", pair, { expectedGenesisHash: GENESIS });
+  const { client, endpoint } = await connectSdkClient(sdk, pair, { onSkip: (ep, e) => log({ event: "rpc_skip", endpoint: ep, error: String(e && e.message || e).slice(0, 160) }) });
+  log({ event: "rpc_endpoint", endpoint, genesisVerified: true });
   return { pair, client, api: client.api };
 }
 async function chainFacts(api, addr) {

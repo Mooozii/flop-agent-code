@@ -13,7 +13,7 @@ Usage: cap_history.py <state_dir> <candidates_or_miners_json>
 Miner list source: ep-*.json tables in state_dir (all known miners), so the
 cache covers miners before candidate filtering.
 """
-import json, os, subprocess, sys, time, concurrent.futures
+import json, os, re, subprocess, sys, time, concurrent.futures
 
 STATE = sys.argv[1]
 CACHE = os.path.join(STATE, 'miner-cap-history.json')
@@ -30,10 +30,53 @@ if cache.get('updatedAt') and now - cache['updatedAt'] < TTL and cache.get('mine
     sys.exit(0)
 
 miners = set()
+endpoint_of = {}
 for f in ('ep-live.json', 'ep-flopmesh.json', 'ep-tensormesh.json', 'ep-mintfleet.json'):
     d = load(os.path.join(STATE, f), {})
     for m in (d.get('miners') or d.get('data') or []):
-        if m.get('miner'): miners.add(m['miner'])
+        if m.get('miner'):
+            miners.add(m['miner'])
+            if m.get('endpoint'): endpoint_of[m['miner']] = m['endpoint']
+# Batch A source completion: ep-trackingport.json (address field; 1700+
+# miners — cap fetch set to top 300 by settled24h so hourly refresh stays
+# inside daily_run's 180s timeout; candidate miners beyond that remain
+# unknown => cap_ok fail-closed as before), vibeman-guide miners, and
+# hayesfloptribe third-party directory (candidates only; daily_run marks
+# source and miner_probe info-proof verifies genesis+account downstream).
+tp = load(os.path.join(STATE, 'ep-trackingport.json'), {}).get('miners') or []
+for m in sorted(tp, key=lambda x: -(x.get('settled24h') or 0))[:300]:
+    if m.get('address'):
+        miners.add(m['address'])
+        if m.get('endpoint'): endpoint_of.setdefault(m['address'], m['endpoint'])
+for miner, ep in [
+    ('5GeVBuys6RPFED34XjiF2brn4aE6Rphnxu6PVm5N25zysdWh', 'https://ada-02.trenddddd.com'),
+    ('5CD2biTNt2kaPhmg3YSf3rgq4b8Ma9P7RUBrHTafMzKi2NWq', 'https://no202.flopnode202.shop'),
+    ('5GRRXhGwJHSU73uFDPHSiQHnZFk4yj7qG4a72NYScy5nLr1s', 'https://q4b-01.trenddddd.com'),
+    ('5CURWY8CRR5EB7pfkGX7DcLgECKTVhaa9X7KP1fBtwL8Vn14', 'https://div-02.trenddddd.com'),
+]:
+    miners.add(miner); endpoint_of.setdefault(miner, ep)
+try:
+    out = subprocess.run(['curl', '-s', '-m', '20',
+        'https://hayesfloptribe.com/api/miner-endpoints?includeAlliance=1&limit=500'],
+        capture_output=True, text=True, timeout=25).stdout
+    hayes = json.loads(out)
+    rows = [{'miner': m.get('miner'), 'endpoint': m.get('endpoint'),
+             'model': m.get('model'), 'minEscrowFlop': m.get('minEscrowFlop'),
+             'account_id': m.get('account_id'), 'source': 'hayesfloptribe'}
+            for m in (hayes.get('data') or []) if m.get('miner') and m.get('endpoint')]
+    if rows:
+        tmp = os.path.join(STATE, 'ep-hayes.json.tmp')
+        json.dump({'updatedAt': now, 'genesisHash': hayes.get('genesisHash'), 'miners': rows}, open(tmp, 'w'), indent=1)
+        os.replace(tmp, os.path.join(STATE, 'ep-hayes.json'))
+        for m in rows:
+            # cap-fetch only escrow-affordable hayes miners (unlock escrow
+            # cap 2.02); full 500 stay in ep-hayes.json for daily filtering
+            if isinstance(m.get('minEscrowFlop'), (int, float)) and m['minEscrowFlop'] <= 2.02:
+                miners.add(m['miner'])
+            endpoint_of.setdefault(m['miner'], m['endpoint'])
+        print(f"hayesfloptribe source: {len(rows)} candidate miners (third-party, info-proof verified downstream)")
+except Exception as e:
+    print(f"hayesfloptribe source fetch failed ({e}); keeping previous ep-hayes.json if any")
 # also keep previously cached miners
 miners.update((cache.get('miners') or {}).keys())
 if not miners:
@@ -53,6 +96,14 @@ def fetch(miner):
             if attempt == 1: return miner, None
             time.sleep(3)
     caps = [r.get('capGflopsPerSec') or 0 for r in rows]
+    # Batch A same-price/fleet rejection filter data: recent channels with
+    # escrow (FLOP) + cap + status, newest first (flopscan order).
+    recent = []
+    for r in rows:
+        try: esc = float(r.get('escrow') or 0) / 1e18
+        except Exception: esc = 0
+        recent.append({'escrow': round(esc, 4), 'cap': r.get('capGflopsPerSec') or 0,
+                       'status': r.get('status'), 'openedAt': r.get('openedAt')})
     closed = [r for r in rows if r.get('status') != 'open']
     paid = sum(1 for r in closed if r.get('paymentStatus') == 'PAID')
     return miner, {
@@ -65,19 +116,44 @@ def fetch(miner):
         'closed': len(closed),
         'settledRate': (paid / len(closed)) if closed else None,
         'updatedAt': now,
+        'recent': recent,
+        'endpoint': endpoint_of.get(miner),
     }
 
 old = cache.get('miners') or {}
 result = dict(old)
 ok = fail = 0
-with concurrent.futures.ThreadPoolExecutor(6) as ex:
+with concurrent.futures.ThreadPoolExecutor(24) as ex:
     for miner, stats in ex.map(fetch, sorted(miners)):
         if stats is None:
             fail += 1
         else:
             result[miner] = stats; ok += 1
+def fleet_key(endpoint):
+    # Operator-domain fleet pattern: gc-#.tensormesh.app -> tensormesh-gc;
+    # *.sslip.io same IP/host suffix -> sslip:<ip-ish label>; else the
+    # registrable domain (m51.flopmesh.com -> flopmesh.com).
+    try:
+        host = re.sub(r'^https?://', '', endpoint or '').split('/')[0].split(':')[0].lower()
+    except Exception:
+        return None
+    if not host: return None
+    if re.match(r'gc-\d+\.', host) and host.endswith('tensormesh.app'): return 'tensormesh-gc'
+    if host.endswith('.sslip.io'):
+        labels = host[:-len('.sslip.io')].split('.')
+        ipish = [l for l in labels if re.fullmatch(r'\d+-\d+-\d+-\d+', l)]
+        return 'sslip:' + (ipish[0] if ipish else '.'.join(labels[-1:]))
+    parts = host.split('.')
+    return '.'.join(parts[-2:]) if len(parts) >= 2 else host
+fleets = {}
+for miner, stats in result.items():
+    fk = fleet_key(stats.get('endpoint') or endpoint_of.get(miner))
+    if not fk or not stats.get('recent'): continue
+    fleets.setdefault(fk, []).extend(stats['recent'])
+for fk in fleets:
+    fleets[fk] = sorted(fleets[fk], key=lambda r: -(r.get('openedAt') or 0))[:60]
 tmp = CACHE + '.tmp'
-json.dump({'updatedAt': now, 'miners': result}, open(tmp, 'w'), indent=1)
+json.dump({'updatedAt': now, 'miners': result, 'fleets': fleets}, open(tmp, 'w'), indent=1)
 os.replace(tmp, CACHE)
 elig = sum(1 for s in result.values()
            if s.get('samples', 0) >= 10 and s.get('maxCap', 0) >= 1000

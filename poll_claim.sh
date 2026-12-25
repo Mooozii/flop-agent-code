@@ -237,10 +237,57 @@ except Exception: print('?')" 2>/dev/null)
     return
   fi
   log "balance check (attempt $ATTEMPT): free=$free"
+  BAL_LAST="$free"
   # User decision 2026-12-09: poll keeps claiming after a grant (spend may
   # fail; refill claiming continues). Balance check is log-only, never stops.
 }
 
+BAL_LAST=""
+# Batch A zombie-202 nonce rotation: state/zombie-202.json tracks per-nonce
+# acceptedAt (first 202 pending), bare502 count since last pending/paid,
+# balanceAtAccept. Rotate to a higher nonce ONLY if accepted >30min AND
+# >=5 bare HTTP 502 AND no pending/paid seen since acceptance streak AND
+# balance known and not increased. faucet_busy (not forwarded) clears the
+# streak and never rotates. Unknown balance = never rotate (fail closed).
+zombie_update() { # $1=OUT json; prints ROTATE:<newnonce> or nothing; logs via stderr file
+  OUT_JSON="$1" BAL_LAST="$BAL_LAST" NONCE="$NONCE" STATE="$STATE" python3 - <<'PYEOF2' 2>>"$LOG"
+import json,os,time
+state=os.environ['STATE']; path=os.path.join(state,'zombie-202.json')
+nonce=os.environ['NONCE']; now=int(time.time())
+try: out=json.loads(os.environ.get('OUT_JSON') or '{}')
+except Exception: out={}
+try: d=json.load(open(path))
+except Exception: d={}
+if str(d.get('nonce'))!=str(nonce): d={'nonce':nonce,'acceptedAt':None,'bare502':0,'balanceAtAccept':None,'lastPendingAt':None}
+bal=os.environ.get('BAL_LAST') or ''
+try: bal=float(bal)
+except Exception: bal=None
+blob=json.dumps(out)
+if 'faucet_busy' in blob:
+    d['bare502']=0  # not forwarded: never a zombie, never rotate on busy
+elif out.get('acceptedPending') or out.get('status')=='pending':
+    if not d.get('acceptedAt'):
+        d['acceptedAt']=now; d['balanceAtAccept']=bal
+    d['lastPendingAt']=now; d['bare502']=0
+elif out.get('bare502'):
+    if d.get('acceptedAt'): d['bare502']=int(d.get('bare502') or 0)+1
+elif out.get('success') or out.get('txHash') or out.get('status')=='paid':
+    d={'nonce':nonce,'acceptedAt':None,'bare502':0,'balanceAtAccept':None,'lastPendingAt':None}
+tmp=path+'.tmp'; json.dump(d,open(tmp,'w')); os.replace(tmp,path)
+# rotation gate: all conditions, fail closed on unknown balance
+if (d.get('acceptedAt') and now-int(d['acceptedAt'])>1800 and int(d.get('bare502') or 0)>=5
+    and bal is not None and d.get('balanceAtAccept') is not None
+    and bal<=float(d['balanceAtAccept'])+0.01):
+    new_nonce=max(now*1000,int(nonce)+1)
+    pend=os.path.join(state,'pending-nonce.txt')
+    try: cur=open(pend).read().strip()
+    except Exception: cur=''
+    if cur==str(nonce):
+        open(pend,'w').write(str(new_nonce))
+        json.dump({'nonce':str(new_nonce),'acceptedAt':None,'bare502':0,'balanceAtAccept':None,'lastPendingAt':None,'rotatedFrom':nonce,'rotatedAt':now},open(path,'w'))
+        print(f"ROTATE:{new_nonce}")
+PYEOF2
+}
 ATTEMPT=0
 while true; do
   ATTEMPT=$((ATTEMPT + 1))
@@ -283,6 +330,12 @@ while true; do
     sleep 10
     continue
   fi
+  ZOMBIE_OUT=$(zombie_update "$OUT")
+  case "$ZOMBIE_OUT" in
+    ROTATE:*)
+      log "ZOMBIE 202 ROTATION: nonce $NONCE accepted >30min with >=5 bare 502, no pending/paid, balance not increased; rotating to ${ZOMBIE_OUT#ROTATE:} (state/zombie-202.json)"
+      NONCE="${ZOMBIE_OUT#ROTATE:}" ;;
+  esac
   REASON=$(echo "$OUT$ERR" | grep -oE '"reason": *"[^"]+"' | head -1)
   # supplement: agent_spend_missing does NOT clear cycle lock here (indexer lag); daily_run grace (settledAt>600s + 2 consecutive) decides
   [ -z "$REASON" ] && REASON=$(echo "$OUT$ERR" | grep -oE 'faucet_busy|1015|ip_cooldown|ip_daily_budget|agent_spend_missing|502|FAUCET_[A-Z_]+|"status": *"pending"' | head -1)

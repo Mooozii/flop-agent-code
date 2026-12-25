@@ -570,6 +570,28 @@ if [ "$BAL_AFTER" != "0" ] && [ "$BAL_AFTER" != "?" ] && [ -n "$BAL_AFTER" ]; th
   FEE_MULT=$(timeout 45 node "$BASE/local/fee_check.mjs" 2>/dev/null || echo "")
   if [ -n "$FEE_MULT" ]; then
     EST_OPEN_FEE=$(python3 -c "print(f'{float(\"$FEE_MULT\")*0.0119:.4f}')" 2>/dev/null || echo "")
+    # Batch A paymentInfo actual fee: fee_check.mjs measures the via-offer
+    # open extrinsic (dummy offer, read-only) into open-fee-estimate.json.
+    # Adopt actual*1.01 only when fresh (<600s), multiplier matches, and
+    # ratio vs conservative mult*0.0119 is sane [0.7,1.3] (outside = distrust
+    # measurement, keep conservative). 1% margin covers multiplier drift
+    # between check and submit; tip + 0.02 buffer + 0.25 floor still counted
+    # separately, so this cannot shrink below the safe floor. Measured
+    # 2026-12-25 @100x: actual 1.1665 vs conservative 1.19.
+    ACTUAL_FEE=$(python3 - "$STATE/open-fee-estimate.json" "$FEE_MULT" "$EST_OPEN_FEE" <<'PYEOF2' 2>/dev/null || echo ""
+import json,sys,time
+try:
+    d=json.load(open(sys.argv[1])); mult=float(sys.argv[2]); cons=float(sys.argv[3])
+    age=time.time()-float(d['ts']); actual=float(d['openFeeWithOffer']); dm=float(d['mult'])
+    if age<600 and abs(dm-mult)/mult<0.05 and cons>0 and 0.7<=actual/cons<=1.3:
+        print(f"{actual*1.01:.4f} {actual:.4f}")
+except Exception: pass
+PYEOF2
+)
+    if [ -n "$ACTUAL_FEE" ]; then
+      log "paymentInfo actual open fee ${ACTUAL_FEE#* } FLOP (conservative est $EST_OPEN_FEE); adopting actual*1.01=${ACTUAL_FEE%% *}"
+      EST_OPEN_FEE="${ACTUAL_FEE%% *}"
+    fi
     if [ -n "$EST_OPEN_FEE" ]; then
       SURVIVAL_FLOOR=$(python3 -c "print(f'{2*(float(\"$UNLOCK_ESCROW_MIN\")+float(\"$EST_OPEN_FEE\")+float(\"$TIP_FLOP\"))+0.25:.4f}')" 2>/dev/null || echo "3.8")
       GAS_RESERVE="$UNLOCK_FLOOR"
@@ -835,8 +857,9 @@ except Exception:
 # channel for one miner, so eligibility = recent network-wide history:
 # samples>=10, >=50% cap>=1000, maxCap>=1000. Unknown miners excluded
 # (strict; no exploration allowance). Pool logged every run.
-try: cap_hist = json.load(open(cap_f)).get('miners') or {}
-except Exception: cap_hist = {}
+try:
+    _cap_doc = json.load(open(cap_f)); cap_hist = _cap_doc.get('miners') or {}; cap_fleets = _cap_doc.get('fleets') or {}
+except Exception: cap_hist = {}; cap_fleets = {}
 def cap_ok(miner):
     s = cap_hist.get(miner) or {}
     # recent-health (2026-12-25 supp4): last 5 channels at least 3 cap>=1000,
@@ -845,6 +868,41 @@ def cap_ok(miner):
     return (s.get('samples', 0) >= 10 and (s.get('maxCap') or 0) >= 1000
             and s.get('capPos', 0) * 2 >= s.get('samples', 1)
             and s.get('capPos5', 0) >= 3)
+# Batch A same-price/fleet rejection filter: miners/fleets that drop
+# small escrows (cap=0, status open/refunded) in our price band
+# (escrow 0.8-1.25x) — single miner last 3 same-price >=2 dropped, or
+# fleet last 10 >=6 dropped, exclude. Missing new fields = pass + log
+# (never zero the pool on absent data; cap_ok above stays fail-closed).
+import re as _re_fleet
+def fleet_key(endpoint):
+    host = _re_fleet.sub(r'^https?://', '', endpoint or '').split('/')[0].split(':')[0].lower()
+    if not host: return None
+    if _re_fleet.match(r'gc-\d+\.', host) and host.endswith('tensormesh.app'): return 'tensormesh-gc'
+    if host.endswith('.sslip.io'):
+        labels = host[:-len('.sslip.io')].split('.')
+        ipish = [l for l in labels if _re_fleet.fullmatch(r'\d+-\d+-\d+-\d+', l)]
+        return 'sslip:' + (ipish[0] if ipish else '.'.join(labels[-1:]))
+    parts = host.split('.')
+    return '.'.join(parts[-2:]) if len(parts) >= 2 else host
+price_filter_missing = 0; price_filter_excluded = []
+def _dropped(rows, escrow, n):
+    band = [r for r in rows if isinstance(r.get('escrow'), (int, float)) and 0.8 * escrow <= r['escrow'] <= 1.25 * escrow][:n]
+    return len(band), sum(1 for r in band if (r.get('cap') or 0) == 0 and r.get('status') in ('open', 'refunded'))
+def price_ok(miner, endpoint, escrow):
+    global price_filter_missing
+    recent = (cap_hist.get(miner) or {}).get('recent')
+    if not recent:
+        price_filter_missing += 1; return True
+    n, d = _dropped(recent, escrow, 3)
+    if n >= 2 and d >= 2:
+        price_filter_excluded.append(f"{miner[:10]} same-price {d}/{n} dropped"); return False
+    fk = fleet_key(endpoint)
+    frows = cap_fleets.get(fk) if fk else None
+    if frows:
+        n, d = _dropped(frows, escrow, 10)
+        if n >= 6 and d >= 6:
+            price_filter_excluded.append(f"{miner[:10]} fleet {fk} {d}/{n} dropped"); return False
+    return True
 cap_pool_before = 0; cap_pool_after = 0
 # Miner failure cooldown (2026-12-10): miners whose session failed or whose
 # channel expired unsettled cool off 2h, doubling per consecutive failure
@@ -916,6 +974,15 @@ def entries():
         yield {'model': g['model'], 'miner': g['miner'], 'endpoint': g['endpoint'],
                'min_escrow': 0.5, 'waiting': 0, 'in_progress': 0,
                'maxTurns': None, 'source': 'vibeman-guide'}
+    # Batch A: hayesfloptribe third-party directory (state/ep-hayes.json,
+    # refreshed by cap_history.py). Candidate source ONLY: same supply
+    # filter, cap screening, price filter, handshake and miner_probe
+    # info-proof genesis+account verification as every other source.
+    import os as _os
+    for m in load(_os.path.join(_os.path.dirname(tp_f), 'ep-hayes.json')).get('miners', []):
+        yield {'model': m.get('model'), 'miner': m.get('miner'), 'endpoint': m.get('endpoint'),
+               'min_escrow': m.get('minEscrowFlop'), 'waiting': 0, 'in_progress': 0,
+               'maxTurns': None, 'source': 'hayesfloptribe', 'account_id': m.get('account_id')}
 # REVIEW1 escrow fallback (2026-12-25, root-caused live: supply 1196 pairs,
 # in-supply min_escrow live 4 (1 <=0.98, cooling), flopmesh 40 min 7.5,
 # tensormesh 129 min 2.0, mintfleet 2 at 1.25 — the 1.0 escrow cap filtered
@@ -954,6 +1021,8 @@ def eligible(tier):
     for e in pool:
         if not cap_ok(e['miner']):
             continue
+        if not price_ok(e['miner'], e['endpoint'], e['escrow_needed']):
+            continue
         t = tp.get(e['miner']) or {}
         _ky = kiyo.get(e['miner']) or {}
         ok.append({**e, 'fallback': tier == 'fallback',
@@ -981,7 +1050,7 @@ if starter.get('openNow') and starter.get('miner') and starter.get('endpoint'):
     smax = starter.get('maxWalletFlop')
     if smin is not None and bal >= smin and max(0.55, smin + 0.02) <= (cheap_cap if cheap_ok else fallback_cap) and (smax is None or bal <= float(smax)) \
        and starter.get('miner') not in excluded and starter.get('miner') not in cooling \
-       and cap_ok(starter.get('miner')) \
+       and cap_ok(starter.get('miner')) and price_ok(starter.get('miner'), starter.get('endpoint'), max(0.55, smin + 0.02)) \
        and (bypass or (starter.get('model'), starter.get('miner')) in supply):
         cands = [c for c in cands if c['endpoint'] != starter['endpoint']]
         starter_c = {'model': starter.get('model'), 'miner': starter.get('miner'),
@@ -1048,6 +1117,8 @@ for c in cands:
     s = cap_hist.get(c['miner']) or {}
     c['cap_pos'] = s.get('capPos'); c['cap_samples'] = s.get('samples'); c['cap_max'] = s.get('maxCap')
 json.dump(cands, open(out, 'w'), indent=2)
+if price_filter_excluded: print(f"same-price/fleet filter excluded: {price_filter_excluded}")
+if price_filter_missing: print(f"same-price/fleet filter: {price_filter_missing} candidate(s) missing recent data, passed (log-only)")
 print(f"candidates={len(cands)} balance={bal} supply_pairs={len(supply)} bypass={bypass} cap_pool {cap_pool_before}->{cap_pool_after} (cap>=1000 history, strict) cheap_ok={len(cheap_ok)} fallback_ok={len(fallback_ok)} fallback_cap={fallback_cap:.4f}")
 for c in cands[:8]:
     print(f"  {c['source']:17} {c['endpoint']:45} {c['model']:18} min={c['min_escrow']} escrow={c.get('escrow_needed')} fallback={bool(c.get('fallback'))} success24h={c['success_rate']} lastSettledMin={c.get('last_settled_min')} settled1h={c.get('settled_1h')} capPos={c.get('cap_pos')}/{c.get('cap_samples')} load={(c.get('waiting') or 0)+(c.get('in_progress') or 0)}")
@@ -1173,7 +1244,10 @@ try: n=int(open(f).read().strip())
 except Exception: n=0
 open(f,'w').write(str(n+1))
 print(n % ${#UNLOCK_TOPICS[@]})" 2>/dev/null || echo 0)
-      local prompt_text="${UNLOCK_TOPICS[$topic_idx]}"
+      # Batch A: /no_think suffix for Qwen3 unlock prompts (faster turn,
+      # lower timeout risk); max_tokens stays 1024 (voucher Gn unchanged
+      # until a settled A/B proves otherwise).
+      local prompt_text="${UNLOCK_TOPICS[$topic_idx]} /no_think"
       log "unlock prompt topic $topic_idx/${#UNLOCK_TOPICS[@]}"
       timeout -k 30 660 flop --network testnet --rpc-timeout 60000 --keystore "$BASE/identity/keystore.json" --password-env FLOP_PW session run --miner "$miner" --model "$model" --endpoint "$endpoint" --prompt "$prompt_text" --max-flop "$escrow" --max-duration 1200 --max-tokens 1024 --via "$VIA_MODE" --indexer https://mailbox.testnet.flop.network --json > "$STATE/session-$idx.json" 2> "$STATE/session-$idx.err"
       echo "$?" > "$STATE/session-$idx.rc"
@@ -1370,6 +1444,15 @@ PYEOF
           # REVIEW1 P0-2: BadNonce rejection never entered the chain
           # (zero-fee) — same refund as no-offer, no balance<10 stop.
           log "miner $A_MINER session hit account-nonce conflict (BadNonce, no channel opened, zero-fee); not a failure, no cooldown, TRIED+fee estimate refunded, replacement candidate next batch"
+          TRIED=$((TRIED-1)); refund_fee_est
+          continue
+        fi
+        if grep -Eiq 'timeout waiting for inclusion|era (expired|exhausted)|ancient birth|State already discarded' "$A_JSON" "$A_ERR" 2>/dev/null; then
+          # Batch A inclusion-fate: extrinsic never included / era expired /
+          # state discarded = zero-fee unpaid. No miner cooldown, TRIED +
+          # fee estimate refunded, NOT a failed burn (distinct from
+          # capacity-full/OfferNonceUsed/opened-unsettled burn class above).
+          log "miner $A_MINER inclusion-fate zero-fee (timeout waiting for inclusion / era expired / State already discarded); not a failure, no cooldown, TRIED+fee estimate refunded, next candidate"
           TRIED=$((TRIED-1)); refund_fee_est
           continue
         fi
