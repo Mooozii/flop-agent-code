@@ -127,6 +127,17 @@ def fleet_key_mirror(host):
     return '.'.join(parts[-2:])
 def no_think(model):
     return 'qwen3' in (model or '').lower()
+# RPC420 mirrors (2026-12-27)
+_RPC_ALLOW={'wss://testnet.flop.network','wss://flop-testnet-rpc.publicnode.com','wss://flop-testnet-rpc.rubynodes.io'}
+def session_rpc(endpoint, age_secs):
+    # fresh (<1800s) + allowlisted genesis-verified endpoint only
+    return endpoint if endpoint in _RPC_ALLOW and age_secs is not None and age_secs < 1800 else None
+def late_reconcile(prev_bal, bal_after, tracked_nonempty):
+    # drop>0.3 scans regardless of tracked channels (blind-spot fix)
+    try: return float(prev_bal) - float(bal_after) > 0.3
+    except Exception: return False
+def outer_timeout_ok(watch_s, settle_s, outer_s):
+    return outer_s >= watch_s + settle_s
 def zombie_bare502_after(events):
     n=0
     for e in events:
@@ -332,6 +343,16 @@ cases = [
     ('outcome drop1.6 burn', outcome_unknown_action(12.0665, 10.4665), 'burn'),
     ('outcome drop0.5 exactly burn', outcome_unknown_action(12.0, 11.5), 'burn'),
     ('outcome balance unreadable burn', outcome_unknown_action(12.0, '?'), 'burn'),
+    ('rpc420 fresh backup endpoint used', session_rpc('wss://flop-testnet-rpc.publicnode.com', 60), 'wss://flop-testnet-rpc.publicnode.com'),
+    ('rpc420 stale endpoint rejected', session_rpc('wss://flop-testnet-rpc.publicnode.com', 3600), None),
+    ('rpc420 unknown endpoint rejected', session_rpc('wss://evil.example', 60), None),
+    ('rpc420 missing endpoint stock', session_rpc(None, 60), None),
+    ('rpc420 late reconcile tracked nonempty scans', late_reconcile(12.07, 10.47, True), True),
+    ('rpc420 late reconcile tracked empty scans', late_reconcile(12.07, 10.47, False), True),
+    ('rpc420 late reconcile small drop no scan', late_reconcile(12.07, 11.97, True), False),
+    ('rpc420 late reconcile balance up no scan', late_reconcile(2.07, 12.07, True), False),
+    ('rpc420 outer 1080 covers watch420+settle450', outer_timeout_ok(420, 450, 1080), True),
+    ('rpc420 outer 660 would self-kill', outer_timeout_ok(420, 450, 660), False),
 ]
 bad = 0
 for name, got, want in cases:

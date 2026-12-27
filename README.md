@@ -15,7 +15,7 @@ Companion prompt (for cold-starting an agent to build this setup): https://githu
 - `local/cap_history.py` — miner capacity-history screening cache
 - `local/kiyo_index.py` — third-party miner ranking overlay (untrusted, ranking only)
 - `local/miner_probe.py` — miner readiness probe
-- `apply_sdk_timeout_patch.sh` — idempotent SDK patches (turn timeout, fee ceiling, tip, era)
+- `apply_sdk_timeout_patch.sh` — idempotent SDK patches (turn timeout, fee ceiling, tip, era 256, watchTransaction 420s confirmation window, open-cause logging)
 - `flop.config.json` — single source of numeric rules
 - `check_config.sh` / `self_test.sh` — config-vs-code checks and boundary self-tests
 
@@ -23,3 +23,4 @@ Companion prompt (for cold-starting an agent to build this setup): https://githu
 This is a sanitized snapshot: residential proxy pool details (IPs, ports, host names), wallet address, and credential references are removed/redacted. Identity/keystore files are not included. You must supply your own identity and network setup; see the prompt repo.
 
 Updated 2026-12-25: Batch A + review fixes (RPC failover, probe shuffle, cap fleet filter, zombie-202 nonce rotation, inclusion-fate classification, escrow fallback, strict settled parse).
+Updated 2026-12-27: rpc420 fixes (session --rpc healthy endpoint, 420s confirmation window aligned with era 256, outer timeout 1080s, cause logging, late channel reconciliation regardless of open-channels, outcome-unknown balance recheck).

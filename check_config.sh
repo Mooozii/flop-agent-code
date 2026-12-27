@@ -97,6 +97,12 @@ chk('fix6 fleet shared tunnel None', all(x in daily and x in cap for x in ('tryc
 chk('fix6 fleet numbered prefix', "re.sub(r'\\d+', '#', parts[0])" in cap and "_re_fleet.sub(r'\\d+', '#', parts[0])" in daily)
 chk('fix6 no_think qwen3 only', '*qwen3*) prompt_text=' in daily)
 chk('outcome unknown no-charge', 'OUTCOME-UNKNOWN NO-CHARGE' in daily and "drop<0.5" in daily and 'no failed burn, no cooldown, STOP_SPEND' in daily and cfg['outcomeUnknown']['rule'].startswith('outcome unknown'))
+# RPC420 (2026-12-27) regression guards
+chk('rpc420 session --rpc healthy endpoint', cfg['rpc420']['watchTransactionMs']==420000 and 'rpc-endpoint.json' in daily and 'rpc-endpoint.json' in fee and '--rpc "$SESSION_RPC"' in daily and 'SESSION_RPC' in daily)
+chk('rpc420 watch 420s patch', 'options.timeoutMs ?? 420_000' in sdkpatch and 'options.timeoutMs ?? 120_000' in sdkpatch)
+chk('rpc420 cause logged patch', 'flop-cause' in sdkpatch and 'cause?.code' in sdkpatch and 'direct-session.js' in sdkpatch)
+chk('rpc420 outer timeout 1080', cfg['rpc420']['outerTimeoutSecs']==1080 and 'timeout -k 30 1080 flop' in daily and 'timeout -k 30 660' not in daily)
+chk('rpc420 late reconcile regardless tracked', 'RPC420 late reconcile' in daily and '[ ! -s "$STATE/open-channels.txt" ] && [ -n "$PREV_BAL" ]' not in daily)
 
 bad = [n for n, ok in checks if not ok]
 for n, ok in checks: print(('PASS ' if ok else 'FAIL ') + n)

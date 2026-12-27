@@ -208,5 +208,15 @@
   "outcomeUnknown": {
     "date": "2026-12-27",
     "rule": "outcome unknown + unsettled: live balance recheck; drop vs pre-open <0.5 = no failed-burn, no miner cooldown, STOP_SPEND stop round, prune timeout tracking; drop>=0.5 (or balance unreadable) = record failed-burn + cooldown + timeout tracking"
+  },
+  "rpc420": {
+    "date": "2026-12-27",
+    "sessionRpc": "fee_check publishes genesis-verified healthy endpoint to state/rpc-endpoint.json; daily_run passes --rpc <endpoint> to flop session run when fresh<1800s and endpoint in allowlist (primary/publicnode/rubynodes); stale/missing = stock primary",
+    "watchTransactionMs": 420000,
+    "watchRule": "SDK watchTransaction default 120s->420s via apply_sdk_timeout_patch.sh (era 256 alignment; 100x queue >120s caused 4 no-charge outcome unknowns)",
+    "causeLogging": "direct-session open catch logs [flop-cause] code/status/txHash/message to stderr (session-*.err) and appends to error message; no bare outcome unknown",
+    "outerTimeoutSecs": 1080,
+    "outerRule": "daily_run session timeout -k 30 660 -> 1080 (420s inclusion + 300-450s inference/settle must not be self-killed mid-settlement)",
+    "lateReconcile": "balance drop>0.3 vs PREV_BAL triggers channel_discover scan regardless of open-channels.txt non-empty (late-landing untracked channel beside a tracked one was invisible); discover dedups tracked ids"
   }
 }

@@ -18,6 +18,17 @@ let api = null;
 try {
   const conn = await connectApi({ onSkip: (ep, e) => console.error(`rpc skip ${ep}: ${String(e && e.message || e).slice(0, 120)}`) });
   api = conn.api;
+  // RPC420 (2026-12-27): publish the genesis-verified healthy endpoint so
+  // daily_run.sh passes it to `flop session run --rpc` — the open extrinsic
+  // must not dead-end on the official primary when fee_check already
+  // failed over. Written on every successful connect (not only when the
+  // paymentInfo measurement below succeeds).
+  try {
+    writeFileSync(join(BASE, 'state', 'rpc-endpoint.json'), JSON.stringify({
+      ts: Math.floor(Date.now() / 1000), endpoint: conn.endpoint,
+      genesis: conn.genesis, head: conn.head, source: 'fee_check-connectApi',
+    }, null, 2));
+  } catch (e) { console.error('rpc-endpoint write failed: ' + String(e && e.message || e).slice(0, 120)); }
   const mult = await api.query.transactionPayment.nextFeeMultiplier();
   const asMultiple = Number(BigInt(mult.toString())) / 1e18;
   if (!Number.isFinite(asMultiple) || asMultiple <= 0) throw new Error('bad multiplier');

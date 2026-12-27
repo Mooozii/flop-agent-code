@@ -434,13 +434,18 @@ log "balance after=$BAL_AFTER"
 # Untracked-escrow fallback (added 2026-12-10): a forceOpen can land while
 # the session attempt reports "no channel reported" (or the script is
 # killed mid-attempt), leaving escrow locked with open-channels.txt empty
-# and no timeout-refund path. If the balance dropped >0.3 since last run
-# and nothing is tracked, scan recent blocks for our ForceOpenRequested
-# events, register any still-open channel, and run recovery immediately.
+# and no timeout-refund path. If the balance dropped >0.3 since last run,
+# scan recent blocks for our ForceOpenRequested events, register any
+# still-open channel, and run recovery immediately.
+# RPC420 late reconcile (2026-12-27): scan REGARDLESS of open-channels.txt
+# non-empty — a late-landing untracked channel beside an already-tracked
+# one was invisible (old condition required the file empty). Discover
+# dedups tracked ids, so a drop explained by the tracked channel is a
+# no-op scan; a second hidden channel gets registered + recovered.
 PREV_BAL=$(cat "$STATE/last-balance.txt" 2>/dev/null || echo "")
-if [ ! -s "$STATE/open-channels.txt" ] && [ -n "$PREV_BAL" ] && [ "$BAL_AFTER" != "?" ] \
+if [ -n "$PREV_BAL" ] && [ "$BAL_AFTER" != "?" ] \
    && python3 -c "import sys; sys.exit(0 if float('$PREV_BAL')-float('$BAL_AFTER')>0.3 else 1)" 2>/dev/null; then
-  log "balance dropped $PREV_BAL -> $BAL_AFTER with no tracked channel; scanning recent blocks for untracked escrow"
+  log "balance dropped $PREV_BAL -> $BAL_AFTER; scanning recent blocks for untracked escrow (RPC420 late reconcile, tracked channels do not suppress scan)"
   DISCOVER_OUT=$(timeout 150 node "$BASE/local/channel_discover.mjs" 600 2>/dev/null); DISCOVER_RC=$?
   echo "$DISCOVER_OUT" | tee -a "$LOG"
   if [ "$DISCOVER_RC" -ne 0 ] || echo "$DISCOVER_OUT" | grep -q "scan incomplete"; then
@@ -1270,6 +1275,23 @@ PYEOF
       "Explain the history of the periodic table from Mendeleev to the modern form: what predictions did it make, how did Moseley atomic numbers fix its anomalies, and how are new elements verified today? Explain in detail with sources and comparisons."
       "Trace how CRISPR went from bacterial immune curiosity to genome-editing tool: what were the key experiments, what limits remain on accuracy and delivery, and how is it regulated in medicine and agriculture? Explain in detail with sources and comparisons."
     )
+    # RPC420 (2026-12-27): session run must use the genesis-verified
+    # healthy endpoint fee_check selected (state/rpc-endpoint.json), not
+    # dead-end on the official primary when it is down/flaky (main RPC
+    # outage 2026-12-26 night; fee_check failed over, session did not).
+    # Fresh (<1800s) + allowlist only; stale/missing = stock primary.
+    SESSION_RPC=$(python3 - "$STATE/rpc-endpoint.json" <<'PYEOF' 2>/dev/null || echo "wss://testnet.flop.network"
+import json,sys,time
+allow={'wss://testnet.flop.network','wss://flop-testnet-rpc.publicnode.com','wss://flop-testnet-rpc.rubynodes.io'}
+try:
+    d=json.load(open(sys.argv[1]))
+    ep=d.get('endpoint'); age=time.time()-float(d.get('ts',0))
+    print(ep if ep in allow and age<1800 else 'wss://testnet.flop.network')
+except Exception:
+    print('wss://testnet.flop.network')
+PYEOF
+)
+    log "session RPC endpoint: $SESSION_RPC (genesis-verified via fee_check failover when fresh)"
     run_attempt() {
       local idx="$1" model="$2" miner="$3" endpoint="$4" escrow="$5"
       local topic_idx=0
@@ -1286,7 +1308,8 @@ print(n % ${#UNLOCK_TOPICS[@]})" 2>/dev/null || echo 0)
       local prompt_text="${UNLOCK_TOPICS[$topic_idx]}"
       case "$(echo "$model" | tr '[:upper:]' '[:lower:]')" in *qwen3*) prompt_text="$prompt_text /no_think" ;; esac
       log "unlock prompt topic $topic_idx/${#UNLOCK_TOPICS[@]}"
-      timeout -k 30 660 flop --network testnet --rpc-timeout 60000 --keystore "$BASE/identity/keystore.json" --password-env FLOP_PW session run --miner "$miner" --model "$model" --endpoint "$endpoint" --prompt "$prompt_text" --max-flop "$escrow" --max-duration 1200 --max-tokens 1024 --via "$VIA_MODE" --indexer https://mailbox.testnet.flop.network --json > "$STATE/session-$idx.json" 2> "$STATE/session-$idx.err"
+      # RPC420: outer timeout 660 -> 1080 (watch 420s inclusion + inference/settle 300-450s; 660 would self-kill mid-settlement and lock escrow)
+      timeout -k 30 1080 flop --network testnet --rpc "$SESSION_RPC" --rpc-timeout 60000 --keystore "$BASE/identity/keystore.json" --password-env FLOP_PW session run --miner "$miner" --model "$model" --endpoint "$endpoint" --prompt "$prompt_text" --max-flop "$escrow" --max-duration 1200 --max-tokens 1024 --via "$VIA_MODE" --indexer https://mailbox.testnet.flop.network --json > "$STATE/session-$idx.json" 2> "$STATE/session-$idx.err"
       echo "$?" > "$STATE/session-$idx.rc"
     }
     while [ "$CHANNELS_OPENED" -lt "$TARGET_CHANNELS" ] && [ "$TRIED" -lt "$MAX_ATTEMPTS" ] && [ "$STOP_SPEND" = "0" ]; do

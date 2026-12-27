@@ -7,6 +7,13 @@
 #     turn timeout are patched.
 #  2. Cooperative-settlement boundedDeadline cap 60s -> 420s
 #     (delivery + finalized-event discovery per bounded call).
+#  3. RPC420 (2026-12-27): watchTransaction default 120s -> 420s. At 100x
+#     the open extrinsic queues >120s in a full block; SDK declared
+#     outcome unknown while era 256 (~7-8.5min) was still alive — 4x
+#     no-charge unknowns in 2 days. 420s aligns with era/settlement cap.
+#  4. RPC420: direct-session open catch-all must not swallow the cause —
+#     log code/status/txHash/message to stderr (session-*.err) and append
+#     to the error message so classification/logs show the real fate.
 # Exact-match only: if any pattern is neither old nor new (SDK upgraded),
 # warn and change nothing.
 set -u
@@ -43,6 +50,18 @@ edits = [
     ("dist/compute-channel/fee-guard.js",
      "export const DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW = 50n * FEE_MULTIPLIER_SCALE;",
      "export const DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW = 100n * FEE_MULTIPLIER_SCALE;"),
+    # RPC420 2026-12-27: inclusion watch 120s -> 420s (era 256 alignment).
+    ("dist/watch-transaction.js",
+     "options.timeoutMs ?? 120_000",
+     "options.timeoutMs ?? 420_000"),
+    # RPC420 2026-12-27: surface original cause (stderr -> session-*.err,
+    # plus appended to message) instead of bare outcome unknown.
+    ("dist/compute-channel/direct-session.js",
+     'throw new DirectSessionError("offer open outcome unknown; reconcile this channel at finality before retrying", expectedId, { cause });',
+     'console.error(`[flop-cause] offer open cause code=${cause?.code ?? cause?.name ?? "unknown"} status=${cause?.status ?? ""} txHash=${cause?.txHash ?? ""} message=${cause instanceof Error ? cause.message : String(cause)}`); throw new DirectSessionError(`offer open outcome unknown; reconcile this channel at finality before retrying [cause code=${cause?.code ?? cause?.name ?? "unknown"} status=${cause?.status ?? ""} txHash=${cause?.txHash ?? ""} message=${cause instanceof Error ? cause.message : String(cause)}]`, expectedId, { cause });'),
+    ("dist/compute-channel/direct-session.js",
+     'throw new DirectSessionError("open submission outcome unknown; retain the original intent and reconcile before retrying", preparedId, { cause });',
+     'console.error(`[flop-cause] force open cause code=${cause?.code ?? cause?.name ?? "unknown"} status=${cause?.status ?? ""} txHash=${cause?.txHash ?? ""} message=${cause instanceof Error ? cause.message : String(cause)}`); throw new DirectSessionError(`open submission outcome unknown; retain the original intent and reconcile before retrying [cause code=${cause?.code ?? cause?.name ?? "unknown"} status=${cause?.status ?? ""} txHash=${cause?.txHash ?? ""} message=${cause instanceof Error ? cause.message : String(cause)}]`, preparedId, { cause });'),
 ]
 files = {}
 for rel, old, new in edits:
@@ -72,9 +91,9 @@ if changed:
         tmp = p + ".timeout-patch.tmp"
         open(tmp, "w").write(s)
         os.replace(tmp, p)
-    print("sdk timeout+fee+tip+era patch applied: turn 240_000, settlement cap 420000n, fee ceiling 100x, tip env FLOP_TIP_PLANCK, era 256")
+    print("sdk timeout+fee+tip+era+watch420+cause patch applied: turn 240_000, settlement cap 420000n, watch 420_000, fee ceiling 100x, tip env FLOP_TIP_PLANCK, era 256, cause logged")
 else:
-    print("sdk timeout+fee+tip+era patch already present: turn 240_000, settlement cap 420000n, fee ceiling 100x, tip env FLOP_TIP_PLANCK, era 256")
+    print("sdk timeout+fee+tip+era+watch420+cause patch already present: turn 240_000, settlement cap 420000n, watch 420_000, fee ceiling 100x, tip env FLOP_TIP_PLANCK, era 256, cause logged")
 PY
 rc=$?
 [ $rc -ne 0 ] && exit $rc
@@ -82,4 +101,6 @@ node --check "$SDK_DIR/dist/compute-channel/transport-http.js" || exit 3
 node --check "$SDK_DIR/dist/compute-channel/direct-session-chain.js" || exit 3
 node --check "$SDK_DIR/dist/compute-channel/fee-guard.js" || exit 3
 node --check "$SDK_DIR/dist/compute-channel/flop-submitter.js" || exit 3
+node --check "$SDK_DIR/dist/watch-transaction.js" || exit 3
+node --check "$SDK_DIR/dist/compute-channel/direct-session.js" || exit 3
 exit 0
