@@ -657,7 +657,7 @@ sys.exit(0 if mult > 70 else 1)" 2>/dev/null; then
           # restart cannot silently swallow the one-time override.
           UNLOCK_EXCEPTION="1"
           TOP_FEE_UNLOCK="1"; TOP_FEE_ATTEMPTS_REMAINING="1"
-          log "UNLOCK EXCEPTION (one-time, SAI approved 2026-12-27): failed-burn cap bypassed for ONE attempt, override armed (consumed on attempt result, not now); all other guards intact"
+          log "UNLOCK EXCEPTION (manual one-time override): failed-burn cap bypassed for ONE attempt, override armed (consumed on attempt result, not now); all other guards intact"
         else
           SKIP_SPEND="1"
           log "FEES TOO HIGH: multiplier ${FEE_MULT}x; >70x failed-burn cap reached (${TOP_FEE_ATTEMPTS_REMAINING:-0} remaining; settled unlocks do not count, grant landing or 24h resets); holding balance, retry next run"
