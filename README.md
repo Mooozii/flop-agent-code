@@ -2,7 +2,7 @@
 
 Execution scripts for a FLOP Network Testnet agent: claim faucet FLOP, spend it on settled inference, refund stuck channels, avoid balance deadlock at high fee multipliers.
 
-Companion prompt (for cold-starting an agent to build this setup): https://github.com/Mooozii/flop-agent-prompt
+**Guide:** Newcomers starting from zero should begin with the prompt repo https://github.com/Mooozii/flop-agent-prompt (hand it to your agent to cold-start the setup). Existing script owners updating an already-running setup: check this repo's latest commits and `flop.config.json` and diff against your local scripts — no need to re-read the full prompt.
 
 ## Files
 - `daily_run.sh` — 5-minute heartbeat: balance/fee checks, unlock single-turn spend, cycle lock, burn breaker, miner selection
