@@ -12,17 +12,17 @@
 //                                                 timeout each (attempts
 //                                                 throttled via state file)
 //   append --dry-run to either: estimate fees only, never submit/record.
-// Fee-aware (2026-12-22, SAI approved): before submitting, estimate the
+// Fee-aware (2026-12-22, manual approval): before submitting, estimate the
 // timeout-tx fee via paymentInfo (includes the live fee multiplier). If the
 // estimate exceeds the free balance, skip WITHOUT recording an attempt, so
 // the next heartbeat (~5m) rechecks and a brief low-multiplier window is
 // caught instead of being locked out by the 6h blind-retry throttle. The 6h
 // throttle now only applies after an actual affordable submission.
-// Profitability (2026-12-23, SAI approved): affordable is not enough —
+// Profitability (2026-12-23, manual approval): affordable is not enough —
 // refund only if est fee <= escrow/2 (escrow 2 @100x fee ~1.39 waits,
 // @70x fee ~0.97 refunds; escrow 1 @100x would net-negative). Exception:
 // balance <1.5 (below hard reserve, deadlock rescue) may refund when net
-// positive (fee < escrow). Deadlock extension (2026-12-25, SAI approved
+// positive (fee < escrow). Deadlock extension (2026-12-25, manual approval
 // after a 2.5 top-up landed at balance 2.64): balance below the open
 // threshold (escrow 1.0 + hard reserve 1.5 + est open fee ~0.855x the
 // timeout fee) also refunds when net positive — chained refunds can lift

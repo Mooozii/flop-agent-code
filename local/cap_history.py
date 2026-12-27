@@ -6,7 +6,7 @@ Network-wide recent channels per miner from flopscan
 same miner (offer/reservation-side), so eligibility is ratio-based:
 samples>=10, >=50% of recent channels cap>=1000, maxCap>=1000, and
 recent-health: last 5 channels at least 3 cap>=1000 (supp4 2026-12-25).
-Unknown/no-data miners are NOT eligible (strict, SAI delegated 2026-12-18).
+Unknown/no-data miners are NOT eligible (strict, design decision).
 Refresh at most hourly; on fetch failure keep stale cache (fail-open to
 cache, fail-closed to no-open for unknown miners).
 Usage: cap_history.py <state_dir> <candidates_or_miners_json>

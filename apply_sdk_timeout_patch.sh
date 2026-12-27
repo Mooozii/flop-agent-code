@@ -1,5 +1,5 @@
 #!/bin/bash
-# Idempotent SDK timeout patch (SAI-approved 2026-12-11).
+# Idempotent SDK timeout patch (operator-approved 2026-12-11).
 # Two timeouts only, no signing/wallet logic:
 #  1. Per-turn liveness 60s -> 240s. NOTE: direct-session-chain passes
 #     60_000 EXPLICITLY to HttpSessionTransport, so the DEFAULT constant
@@ -32,7 +32,7 @@ edits = [
     ("dist/compute-channel/direct-session-chain.js",
      "left < 60000n ? left : 60000n",
      "left < 420000n ? left : 420000n"),
-    # 2026-12-16 SAI: SDK default client-side fee ceiling 50x -> 100x
+    # 2026-12-16 operator: SDK default client-side fee ceiling 50x -> 100x
     # (runtime cap is 100x; 50x was only the SDK default, others settling
     # all day at 89-100x proved opens work above 50x).
     # Batch1 2026-12-25: tip support. CLI 0.14.0/SDK 0.19.0 have no native

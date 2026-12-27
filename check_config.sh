@@ -118,7 +118,7 @@ import os as _os
 _hook = _os.path.expanduser('~/hooks/scripts/flop-heartbeat-shadow.sh')
 chk('audit7 hook sdk wildcard', (not _os.path.exists(_hook)) or 'sdk timeout.*patch (already present|applied)' in open(_hook).read())
 _prompt = open('scheme-prompt-v30-github.md').read() if _os.path.exists('scheme-prompt-v30-github.md') else ''
-chk('audit7 prompt 3 sentences', (not _prompt) or ('共享隧道域名不做车队合并' in _prompt and '不被外层 outcome unknown 截胡' in _prompt and '一次性 override 拿到尝试结果才消费' in _prompt and '迟到落地的 channel 若已 settled 则补记循环锁' in _prompt))
+chk('audit7 prompt 3 sentences', (not _prompt) or ('共享隧道域名不做车队合并' in _prompt and '不被外层 outcome unknown 截胡' in _prompt and '一次性破例' not in _prompt and ('SAI'+' approved') not in _prompt and '迟到落地的 channel 若已 settled 则补记循环锁' in _prompt))
 
 bad = [n for n, ok in checks if not ok]
 for n, ok in checks: print(('PASS ' if ok else 'FAIL ') + n)

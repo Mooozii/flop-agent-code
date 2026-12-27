@@ -46,15 +46,15 @@ echo $$ > "$PIDFILE"
 
 log() { echo "[$(TZ=Asia/Tokyo date '+%F %T JST')] $*" >> "$LOG"; }
 
-# --- residential failover pool (2026-12-21, SAI approved) ---
+# --- residential failover pool (2026-12-21, manual approval) ---
 # JP-03 10000 dead. 40 residential lines (8 original + 32 JP/KR added
-# 2026-12-24, SAI approved), ONE active at a time, same
+# 2026-12-24, manual approval), ONE active at a time, same
 # wallet/nonce. Switch ONLY on verified tunnel death: >=3 consecutive
 # residential transport failures (no HTTP response) AND probe of the active
 # line fails. Any faucet HTTP response (faucet_busy / ip_daily_budget /
 # ip_cooldown / agent_spend_missing / grant) proves the tunnel alive and
 # NEVER triggers a switch. Preference (40): active 10000 first, then A-tier new lines
-# 10000-10000 ascending (host-a/host-b interleaved), then 10000, then
+# 10000-10000 ascending (micro-1/micro-2 interleaved), then 10000, then
 # remaining original lines in old order (10000 10000 10000 10000 10000
 # 10000), then B-tier new lines 10000-10000 ascending. Candidate scans
 # probe in parallel batches of 4 (residential_probe_batch) and take the
@@ -300,7 +300,7 @@ while true; do
   # 2026-12-16: CLI faucet request internally waits out retryAfter (20-36s)
   # so nominal 10-15s sleep meant actual 40-90s intervals. Direct async POST
   # instead, rotating IPv4/IPv6/residential (separate IP budgets; residential = JP
-  # residential exit via host SOCKS5 port 10000, fail-closed),
+  # residential exit via Oracle micro-1 SOCKS5 port 10000, fail-closed),
   # quick mode: a 202 pending returns immediately, same nonce re-POST next
   # round. Per-line ip_cooldown: a cooled line is skipped for the next line
   # instead of pausing the whole loop; all cooled -> sleep 60s.

@@ -45,13 +45,13 @@ const zombieFlags = (httpStatus, parsed) => ({
 });
 const family = [4,6].includes(Number(process.argv[3])) ? Number(process.argv[3]) : undefined;
 const quick = process.env.FLOP_CLAIM_QUICK === '1';
-// Residential line (2026-12-16): argv[3]='residential' routes the same
-// signed POST via system proxy CONNECT -> host SOCKS5 (new port
-// 10000, fail-closed gateway) -> faucet. Same nonce/body as other
+// JP-home residential line (2026-12-16): argv[3]='residential' routes the same
+// signed POST via system proxy CONNECT -> Oracle micro-1 SOCKS5 (new port
+// 10000, fail-closed tun9 gateway) -> faucet. Same nonce/body as other
 // lines; credentials read from proxy-credentials.txt, never printed.
 // Short timeouts so a dead residential node cannot stall the other lines.
 // 2026-12-21 failover pool: JP-03 (10000) dead; 40 residential lines
-// (8 original + 32 JP/KR added 2026-12-24, SAI approved), ONE
+// (8 original + 32 JP/KR added 2026-12-24, manual approval), ONE
 // active at a time (state/residential-active.json, written by poll_claim.sh only
 // after verified tunnel death). argv[3]='residential-probe' argv[4]=<port> only
 // checks tunnel+exit IP via api.ipify.org, never claims. Credentials by
@@ -107,11 +107,11 @@ if (process.argv[3] === 'residential' || process.argv[3] === 'residential-probe'
   const [poolLabel, poolExit] = residential_POOL[socksPort] || ['jp-03-legacy', '0.0.0.0'];
   let socksHost, socksUser, socksPw;
   if (socksPort === 10000) {
-    const credLine = fs.readFileSync(path.join(home, 'workspace/proxy-host/proxy-credentials.txt'), 'utf8')
-      .split('\n').find(l => l.startsWith('host-1 '));
+    const credLine = fs.readFileSync(path.join(home, 'workspace/oracle-arm/proxy-credentials.txt'), 'utf8')
+      .split('\n').find(l => l.startsWith('micro-1 '));
     [, , socksHost, , socksUser, socksPw] = credLine.split(/\s+/);
   } else {
-    const credLine = fs.readFileSync(path.join(home, 'workspace/proxy-host/residential-fingerprint-credentials.txt'), 'utf8')
+    const credLine = fs.readFileSync(path.join(home, 'workspace/oracle-arm/residential-fingerprint-credentials.txt'), 'utf8')
       .split('\n').find(l => { const f = l.trim().split(/\s+/); return Number(f[3]) === socksPort; });
     if (!credLine) { console.log(JSON.stringify({ probe, ok: false, port: socksPort, error: 'no credential for port' })); process.exit(0); }
     [, , socksHost, , socksUser, socksPw] = credLine.trim().split(/\s+/);

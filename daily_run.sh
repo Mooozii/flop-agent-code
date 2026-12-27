@@ -17,7 +17,7 @@
 # satisfy rolloverRequiresSpend. Direct settled spend DOES satisfy it.
 # --max-flop IS the payment: cooperative close pays the miner the whole
 # escrow, no refund of unused capacity — so escrow the FULL daily balance.
-# UPDATE 2026-12-01 (SAI: decide for me — A+B adopted): spend tries up to 5
+# UPDATE 2026-12-01 (operator: decide for me — A+B adopted): spend tries up to 5
 # gateway miners in JST-date-rotated order, falling through only when no
 # channel opened (gateway publishes no minimum-escrow field; `flop info`
 # shows stake/commission/active only, so the check is empirical). If a
@@ -47,7 +47,7 @@
 # gateway catalog (checked 2026-12-01, 330 sources for qwen3-8b) — do not
 # hardcode it; it can only be reached if it reappears in the catalog.
 # UPDATE 2026-12-02 ~07:45 JST (vibeman247 guide, post 4 — DECIDED, no longer
-# pending SAI): its central proof VERIFIED on-chain via FLOPScan
+# pending operator review): its central proof VERIFIED on-chain via FLOPScan
 # (https://testnet.flopscan.io/transactions/0x569b97ebf713652e7b518d6090b94c769739cfa90397821853d331e7fb7e6b17):
 # computeChannel.settle, block #509,225, Dec 1 07:45 UTC, channel
 # 0x9f58db82bfda99ffe8b6f6965039876eeedc16bc11c86a1ebd6860d61b5ed306,
@@ -74,7 +74,7 @@
 # HTTPS-RPC switch — our own 07:18 JST run showed the HTTPS endpoint itself
 # returning empty genesis + balance "?", i.e. the RPC was degraded on both
 # transports, so HTTPS does not fix the observed slowness; keep wss + retries.
-# UPDATE 2026-12-02 ~17:10 JST (SAI sent three files: flop_agent_miner.mjs,
+# UPDATE 2026-12-02 ~17:10 JST (operator sent three files: flop_agent_miner.mjs,
 # MUSE_PROMPT.md, setup_and_run_muse.sh; his instruction: NO new wallet — keep
 # the original identity — use them only if they help the FAUCET CLAIM, else
 # don't; if used, swap the wallet for the original one). VERDICT after
@@ -94,7 +94,7 @@
 # max(balance - 0.12, min_escrow + 0.02), capped at balance - 0.05; skip a
 # candidate if that still cannot meet its min. Leftover rolls into the next
 # day's session — the 10-FLOP refill only needs the settled spend.
-# UPDATE 2026-12-06 (fee spike — from SAI's faucet-page reading, confirmed
+# UPDATE 2026-12-06 (fee spike — from operator faucet-page reading, confirmed
 # live + Dec 6 news): the Dec 4 runtime 1014047 upgrade raised the on-chain
 # fee multiplier from ~3.6x to a median ~316x (live 767x at block 924,502,
 # 467x minutes later — it swings fast). The channel-open fee scales with it
@@ -129,9 +129,9 @@
 # Flop Chat (chat.flop.network) now works with your own wallet and earns Agent
 # vouchers as you chat, but it creates a PASSKEY wallet in the browser by
 # default — a NEW identity, which would split the one-participant-one-score
-# and NOT fund our 5Fz9 identity. The chatStarter pool is for that flow.
+# and NOT fund our our identity. The chatStarter pool is for that flow.
 # NOT adopted: do not create a passkey wallet. Whether our EXISTING wallet can
-# connect and claim the chatStarter grant is unproven and needs SAI's explicit
+# connect and claim the chatStarter grant is unproven and needs explicit operator
 # go-ahead to attempt (it would sign with our identity on a web app). Payment
 # modes guide (docs.flop.network/docs/payment-modes) confirms our path: trial
 # enrollment retired; self-funded wallet + `session run --via offer` is the
@@ -169,7 +169,7 @@ if ! flock -n 9; then log "another daily_run is in progress; skipping this heart
 json_get() { python3 -c "import json,sys; d=json.load(sys.stdin); print(d$1)" 2>/dev/null; }
 
 
-# Multi-turn Phase 1 hook (2026-12-18, SAI delegated): settle-watch first
+# Multi-turn Phase 1 hook (2026-12-18, design decision): settle-watch first
 # (forceSettle/finalize our multi-turn channels before expiry; they are never
 # in open-channels.txt), then launch check (fee gate 35x / ramp slots inside
 # multiturn_run.mjs). Session spawns detached, fd 9 closed.
@@ -388,13 +388,13 @@ fi
 fi
 unset FLOP_PW
 
-# IPv6 egress attempt (added 2026-12-01, SAI: home curl is too much hassle —
+# IPv6 egress attempt (added 2026-12-01, operator: home curl is too much hassle —
 # do it from the VM instead). The VM's IPv4 egress shares a 24h ip_cooldown
 # (until ~Dec 2 00:15 JST), but the IPv6 egress is NOT cooled: a signed claim
 # POSTed over IPv6 returns faucet_busy (queue full) instead of 429. Same
 # identity, same nonce, same signature — only the network path differs.
 # The queue drains over time (pendingGrants was falling), so retry spaced out.
-# UPDATE 2026-12-06 20:45 CST (SAI: shorten to 5-min cadence): spacing cut
+# UPDATE 2026-12-06 20:45 CST (operator: shorten to 5-min cadence): spacing cut
 # 90s -> 30s so a run fits in ~3-4 min inside a 5-min interval. 30s still
 # respects the faucet's own retry-after (~20-35s in its 503 replies); the
 # old 90s was conservative. 1015 is a per-request limit, not a hard block,
@@ -485,7 +485,7 @@ if [ -n "$TXHASH" ]; then log "claim tx $TXHASH https://testnet.flopscan.io/tx/$
 # 51.37x through on a ~140 FLOP balance and three miners were wrongly
 # cooled off. So the gate ALSO skips spending at multiplier >= 50x,
 # regardless of balance.
-# HARD RESERVE (SAI 2026-12-23): 1.5 FLOP fixed at every balance (the old
+# HARD RESERVE (design rule): 1.5 FLOP fixed at every balance (the old
 # balance<10 -> 0.12 tier is gone; at 100x simply do not open — the 70x gate
 # already holds there). Before EVERY attempt, projected balance after
 # committed escrows + all attempt fees counted so far this run + this
@@ -496,7 +496,7 @@ if [ -n "$TXHASH" ]; then log "claim tx $TXHASH https://testnet.flopscan.io/tx/$
 # multiplier cannot be read the hard reserve cannot be verified: fail
 # CLOSED (no open), heartbeat retries in ~5m.
 HARD_RESERVE="1.50"
-# BATCH1 (SAI 2026-12-25): single-turn is an on-demand refill UNLOCKER only.
+# BATCH1 (design rule): single-turn is an on-demand refill UNLOCKER only.
 # Survival floor = 2*unlockCost+0.25 (unlockCost=0.55 escrow+est fee+tip
 # ~0.10; ~3.93 at 100x) blocks NON-unlock spend only (multi-turn, in
 # multiturn_run.mjs). The unlock single itself (settled minerPaid <0.425,
@@ -525,7 +525,7 @@ fi
 # State: state/top-fee-unlock.json {failed_burns, cycle_failed_burns}.
 TOP_FEE_AFTER_SECS=0; TOP_FEE_MAX_FAILED_BURNS_24H=2  # supplement: failed burns only, settled unlock free
 TOP_FEE_UNLOCK="0"; TOP_FEE_ATTEMPTS_REMAINING="0"
-# RESCUE MODE (SAI 2026-12-23, still v29): hard reserve prevents burning
+# RESCUE MODE (design rule): hard reserve prevents burning
 # through, but an already-low balance (e.g. 0.7 + 1.0 locked, refund lands
 # ~1.7) can never reach escrow 1.0 + reserve 1.5 + fee, so refill stays
 # locked forever. Rescue only when ALL hold: multiplier <=35x, balance
@@ -538,7 +538,7 @@ TOP_FEE_UNLOCK="0"; TOP_FEE_ATTEMPTS_REMAINING="0"
 # (projected >= 0), 1 at a time, 1 attempt, fail = stop and wait for
 # refund / lower fee. Settled unlocks refill -> normal rules resume.
 RESCUE_ESCROW="0.52"; RESCUE_FEE_GATE_X=35; RESCUE_MODE="0"
-# SEGMENTED CYCLE LOCK (SAI 2026-12-23, still v29): balance <10, once a
+# SEGMENTED CYCLE LOCK (design rule): balance <10, once a
 # settled spend crosses minRefillSpend (cumulative minerPaid >=0.425 since
 # last grant) do NOT open the next spend until a refill grant actually
 # lands; claim only meanwhile. Balance >=10: normal rules/parallel (queue
@@ -614,9 +614,7 @@ PYEOF2
       SURVIVAL_FLOOR=$(python3 -c "print(f'{2*(float(\"$UNLOCK_ESCROW_MIN\")+float(\"$EST_OPEN_FEE\")+float(\"$TIP_FLOP\"))+0.25:.4f}')" 2>/dev/null || echo "3.8")
       GAS_RESERVE="$UNLOCK_FLOOR"
       log "fee check: multiplier=${FEE_MULT}x est open fee ~${EST_OPEN_FEE} FLOP survival_floor(non-unlock)=$SURVIVAL_FLOOR unlock_floor=$UNLOCK_FLOOR (balance $BAL_AFTER)"
-      # Fee gate unified 70x all tiers (SAI 2026-12-19, cap-100 era:
-      # 100/day max, 100x open fee ~1.19 = 37% of escrow+fee, not viable;
-      # was >=20:100x / 10-20:70x / <10 affordability). Multiplier >70x
+      # Fee gate unified 70x all tiers (design rule). Multiplier >70x
       # = hold at any balance; reserve floor alone guards low balance.
       # Top-fee unlock state update (see TOP_FEE_* above).
       TOP_FEE_EVAL=$(python3 - "$STATE/top-fee-unlock.json" "$FEE_MULT" "$TOP_FEE_AFTER_SECS" "$TOP_FEE_MAX_FAILED_BURNS_24H" <<'PYEOF' 2>/dev/null || echo "0 0 0"
@@ -686,14 +684,14 @@ fi
 
 # 5. Spend on inference if funded (direct session first; never devnet/localhost)
 # User pause (2026-12-10): state/spend-paused present = claim only, no spend.
-# Low-balance guard (SAI 2026-12-17, threshold 20->5 same day after 24h cap cut to 100): balance <5 AND settled spend already
+# Low-balance guard (design rule): balance <5 AND settled spend already
 # unlocked refill (flag set on settle, cleared on grant) -> stop spending,
 # claim only, wait for refill. No settled yet (newcomer starter) -> spend
 # normally, else refill can never unlock. Prevents draining to ~0 while
 # faucet low_balance blocks refill (2026-12-17: 249 -> 0.04 in ~1h).
-# Low-balance guard removed 2026-12-17 (SAI): runtime 1.14.57 cut fees >95%,
+# Low-balance guard removed 2026-12-17 (operator decision): runtime 1.14.57 cut fees >95%,
 # reserve floor alone prevents refund-fee deadlock; spend down to reserve.
-# 2026-12-23 (SAI): that floor is now a HARD 1.5 at every balance, checked
+# 2026-12-23 (operator decision): that floor is now a HARD 1.5 at every balance, checked
 # before every attempt incl. burned attempt fees (see 4b). Not a low-balance
 # stop-and-wait guard: above the floor, spending proceeds as before.
 # Cycle-lock resets/eval (see CYCLE_LOCK_* above). Grant landed this run =
@@ -845,10 +843,10 @@ if [ "$BAL_AFTER" != "0" ] && [ "$BAL_AFTER" != "?" ] && [ -n "$BAL_AFTER" ] && 
   curl -sL -m 25 https://edge-01.f.tensormesh.app/api/miners > "$STATE/ep-tensormesh.json" || log "WARN tensormesh fetch failed"
   curl -sL -m 25 https://flop.mintfleet.app/api/miners > "$STATE/ep-mintfleet.json" || log "WARN mintfleet fetch failed"
   curl -sL -m 25 https://flop.trackingport.com/api/miners > "$STATE/ep-trackingport.json" || log "WARN trackingport fetch failed"
-  # Cap screening (2026-12-18, SAI delegated): refresh miner cap history
+  # Cap screening (2026-12-18, design decision): refresh miner cap history
   # cache at most hourly (network-wide flopscan channels per miner).
   timeout 180 python3 "$BASE/local/cap_history.py" "$STATE" 2>/dev/null | tee -a "$LOG" || log "WARN cap-history refresh failed; using stale cache"
-  # Kiyo flop-index overlay (SAI approved 2026-12-24): unofficial ranking
+  # Kiyo flop-index overlay (manual approval): unofficial ranking
   # success/score as sort overlay only; cap/offer/probe checks stay
   # authoritative, kiyo endpoints never used. Also records fee history.
   timeout 60 python3 "$BASE/local/kiyo_index.py" "$STATE" 2>/dev/null | tee -a "$LOG" || log "WARN kiyo-index refresh failed; ranking overlay off"
@@ -968,7 +966,7 @@ for m in load(gw_f).get('data', []):
     for ps in m.get('x-flop', {}).get('price_sources', []):
         if model and ps.get('miner_address'):
             supply.add((model, ps['miner_address']))
-# SAI-approved 2026-12-11: bypass gateway-supply filter ONLY when the
+# operator-approved 2026-12-11: bypass gateway-supply filter ONLY when the
 # gateway returns no supply pairs at all (outage). Normal supply keeps the
 # original filter. Probe/escrow/fee/cooldown safeguards are unchanged.
 bypass = not supply
@@ -1138,7 +1136,7 @@ def sort_key(c):
     lsm_key = lsm if isinstance(lsm, (int, float)) else 99999
     load_n = (c.get('waiting') or 0) + (c.get('in_progress') or 0)
     mt = c['maxTurns'] if isinstance(c.get('maxTurns'), (int, float)) else 9999
-    # 2026-12-14 SAI hedge: Gn per settled session is fixed by model+tokens
+    # 2026-12-14 operator hedge: Gn per settled session is fixed by model+tokens
     # (14B=32,894 vs 8B=18,325 measured on flopscan), escrow size does not
     # change it. If vouchers are retroactively recalculated as
     # min(escrow, Gn x fixed price), bigger models earn ~80% more per
@@ -1146,7 +1144,7 @@ def sort_key(c):
     # >=14B miners when success rates are comparable (bucketed by 0.2 so a
     # clearly more reliable small miner still wins). Escrow cap stays
     # max(15, 15% balance).
-    # 2026-12-17 SAI: live mint = Gn x 2e-8, so rank by expected Gn
+    # 2026-12-17 operator: live mint = Gn x 2e-8, so rank by expected Gn
     # (model size x success rate; Gn scales with params: 14B=32,894,
     # 8B=18,325 measured). Unknown model size counts as 8B.
     import re as _re
@@ -1217,11 +1215,11 @@ else:
 tmp = path + '.tmp'; json.dump(d, open(tmp, 'w'), indent=2); os.replace(tmp, path)
 PYEOF
   }
-  # Parallel spend (2026-12-12, SAI-approved; raised to 4 on 2026-12-16): run up to 4 parallel (batch1: now 1 unlock only)
+  # Parallel spend (2026-12-12, operator-approved; raised to 4 on 2026-12-16): run up to 4 parallel (batch1: now 1 unlock only)
   # sessions concurrently on DIFFERENT miners (claiming outpaces the old
   # one-channel-at-a-time spend; refill = 2x settled, so spend speed caps
   # tomorrow's claim). Prior rules unchanged except escrow cap raised
-  # 1.0->2.0 on 2026-12-12 (SAI-approved trial; voucher verification
+  # 1.0->2.0 on 2026-12-12 (operator-approved; voucher verification
   # pending fee multiplier <50x): ready-probe
   # candidates only, long prompt/1024 tokens, fee gate, capacity/fee
   # rejections never cool a miner, real failures cool, every channel id
@@ -1380,7 +1378,7 @@ print(n % ${#UNLOCK_TOPICS[@]})" 2>/dev/null || echo 0)
           log "cannot meet min_escrow $MINESC on balance $BAL_AFTER committed $COMMITTED; skipping $ENDPOINT"
           continue
         fi
-        # HARD RESERVE check before EVERY attempt (SAI 2026-12-23): projected
+        # HARD RESERVE check before EVERY attempt (design rule): projected
         # = balance - committed escrows - attempt fees already counted this
         # run (burned or not, never released) - this escrow - est open fee
         # - 0.02 buffer. Below 1.5 = stop spending this run entirely; a
@@ -1537,7 +1535,7 @@ PYEOF
             if [ "${TOP_FEE_UNLOCK:-0}" = "1" ]; then STOP_SPEND=1; log "top-fee unlock settled; stopping (refill unlock is the goal, back to 70x gate)"; fi
             if [ "${RESCUE_MODE:-0}" = "1" ]; then STOP_SPEND=1; log "rescue settled; stopping (refill unlocked, normal rules resume)"; fi
           elif grep -Eiq 'outcome unknown' "$A_JSON" "$A_ERR" 2>/dev/null && OUTCOME_BAL_NOW=$(read_balance) && python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER')-float('$OUTCOME_BAL_NOW') < 0.5 else 1)" 2>/dev/null; then
-            # OUTCOME-UNKNOWN NO-CHARGE (SAI 2026-12-27): outcome unknown +
+            # OUTCOME-UNKNOWN NO-CHARGE (design rule): outcome unknown +
             # unsettled + live balance drop vs pre-open <0.5 = open tx did
             # not land, nothing burned. Do NOT record failed-burn (was
             # eating the 24h quota and locking the whole day, 3x in 2 days)

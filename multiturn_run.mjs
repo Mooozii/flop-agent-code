@@ -1,4 +1,4 @@
-// multiturn_run.mjs — FLOP Testnet multi-turn Phase 1 (SAI delegated decision 2026-12-18).
+// multiturn_run.mjs — FLOP Testnet multi-turn Phase 1 (design decision).
 // Ramp: parallel 1 until 2 consecutive settled-PAID with mint confirmed, then parallel 2.
 // Params: escrow 1.0 hard budget cap (no topUp), 32 turns, max_tokens 1024/turn,
 // windowSeconds 14400, cap>=5000 qwen3-14b miners only (no sslip.io), fee gate
@@ -284,7 +284,7 @@ function settleOutcome(rec, ok, detail, paidFlop = null) {
   const r = ramp();
   if (ok) {
     r.streak += 1; saveRamp(r);
-    // Cycle-lock marker (SAI 2026-12-23): accumulate the REAL on-chain
+    // Cycle-lock marker (design rule): accumulate the REAL on-chain
     // minerPaid (REVIEW1 P1-6.2: hardcoded 0.85 locked single-turn unlock
     // even when actual paid was 0.09/0.365 < 0.425). Unknown paid adds 0 —
     // never fabricate. settledAt/flag only once cumulative >=0.425, same

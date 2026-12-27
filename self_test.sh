@@ -230,7 +230,7 @@ cases = [
     ('bal9.9 @10x multi holds (min balance)', multi_open(9.9, 10), False),
     ('bal100 @51x multi holds (gate)', multi_open(100, 51), False),
     ('bal100 @100x multi holds', multi_open(100, 100), False),
-    # Top-fee unlock simulations (SAI 2026-12-23)
+    # Top-fee unlock simulations (design rule)
     ('unlock newcomer5 @100x direct attempt1 opens (3.23<3.79 floor exempt)', top_open(5, 100, 0, 0), True),
     ('unlock newcomer5 burn->3.81 attempt2 opens', top_open(3.81, 100, 1, 1), True),
     ('unlock bal2.62 @100x 2 burns capped', top_open(2.62, 100, 2, 2), False),
@@ -247,7 +247,7 @@ cases = [
     ('refund bal2.64 escrow2 fee1.39 deadlock refunds', refund_now(2.64, 2.0, 1.39), True),
     ('refund bal3.86 escrow2 fee1.39 above threshold waits', refund_now(3.86, 2.0, 1.39), False),
     ('refund bal2.64 escrow1 fee1.39 net-negative waits', refund_now(2.64, 1.0, 1.39), False),
-    # Rescue-mode simulations (SAI 2026-12-23)
+    # Rescue-mode simulations (design rule)
     ('rescue bal1.25 @35x projected0.29 opens', rescue_open(1.25, 35), True),
     ('rescue bal1.7 @35x normal unlock affordable, not rescue', rescue_open(1.7, 35), False),
     ('rescue bal0.7 @35x no (cost 0.94 > bal)', rescue_open(0.7, 35), False),
@@ -258,7 +258,7 @@ cases = [
     ('rescue refill unlocked holds', rescue_open(1.25, 35, refill_locked=False), False),
     ('rescue open channel pending refund holds', rescue_open(1.25, 35, open_channel=True), False),
     ('rescue bal0.1399 @10x no (too low)', rescue_open(0.1399, 10), False),
-    # Cycle-lock simulations (SAI 2026-12-23)
+    # Cycle-lock simulations (design rule)
     ('cycle bal5 settled0.85 no refill holds', cycle_open(5, settled_paid=0.85), False),
     ('cycle bal5 settled refill lands opens', cycle_open(5, settled_paid=0.85, refill_landed=True), True),
     ('cycle bal15 settled no refill opens (normal)', cycle_open(15, settled_paid=0.85), True),
@@ -268,7 +268,7 @@ cases = [
     ('cycle bal5 lock 49h stale expires opens', cycle_open(5, settled_paid=0.85, lock_age_h=49), True),
     ('cycle bal9.99 settled holds', cycle_open(9.99, settled_paid=0.85), False),
     ('cycle bal10 settled opens (boundary)', cycle_open(10, settled_paid=0.85), True),
-    # Kiyo overlay score (SAI 2026-12-24): eff expected-Gn factor
+    # Kiyo overlay score (design rule): eff expected-Gn factor
     ('unresolved refund blocks new submission', (lambda fin,death,cn,rn: fin>death and cn==rn)(100,200,529,529), False),
     ('unresolved refund dead after deathBlock nonce same', (lambda fin,death,cn,rn: fin>death and cn==rn)(300,200,529,529), True),
     ('unresolved refund nonce advanced proceeds', (lambda cn,rn: cn>rn)(530,529), True),

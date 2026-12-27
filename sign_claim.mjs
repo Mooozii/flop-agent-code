@@ -1,4 +1,4 @@
-// Sign the faucet claim WITHOUT submitting it, so SAI can submit the same
+// Sign the faucet claim WITHOUT submitting it, so the operator can submit the same
 // signed request from a different egress IP (his home network) and bypass
 // the shared-IP 24h ip_cooldown. Same identity, same nonce — never a new
 // wallet, never a new nonce. The signature covers exactly

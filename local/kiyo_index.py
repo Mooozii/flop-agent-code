@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kiyo flop-index overlay (SAI approved 2026-12-24).
+"""kiyo flop-index overlay (manual approval).
 
 Fetches unofficial miner ranking + fee history from flop.kiyo-tech.com,
 caches 10 min in state/kiyo-index.json, appends fee multiplier history to
