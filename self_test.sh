@@ -26,7 +26,11 @@ def unlock_open(balance, mult, min_escrow=0.5, fees_counted=0.0, settled_paid=0.
     return balance - fees_counted - unlock_escrow(min_escrow) - mult * FEE - TIP - BUF >= c['batch1']['unlockFloorFlop']
 def top_open(balance, mult, high_hours, attempts_24h, fees_counted=0.0):
     return unlock_open(balance, mult, fees_counted=fees_counted, burn_subs_24h=attempts_24h)
-def burn_limit(balance): return 1 if balance <= 5.0 else 2
+def burn_limit(balance, top_fee=False, remaining=2):
+    # AUDIT7 P1-3: last quota slot also limits to 1 even balance>5
+    if balance <= 5.0: return 1
+    if top_fee and remaining <= 1: return 1
+    return 2
 def refund_now(balance, escrow, fee, tip=0.0):
     total = fee + tip  # supp4: fee includes tip
     if total > balance: return False  # unaffordable: skip unrecorded
@@ -174,6 +178,42 @@ def shuffle_head(items, head_n, seed, bands=None, srs=None):
     else: n=head_n
     grp=items[:n]; random.Random(seed).shuffle(grp)
     return grp+items[n:]
+
+# AUDIT7 mirrors (2026-12-27)
+_KNOWN_NONOPEN = _re.compile(r'MinerCapacityFullyReserved|TooManyCapacityReservations|OfferNonceUsed|no live signed offer|BadNonce|Priority is too low|Transaction is outdated|era (expired|exhausted)|ancient birth|State already discarded', _re.I)
+def cause_branch(err, settled=False, miner_paid=0):
+    # P1-1: known non-open + no settled -> precise classification, else opened
+    if settled or miner_paid > 0: return 'opened'
+    if _KNOWN_NONOPEN.search(err or ''): return 'precise'
+    return 'opened' if 'outcome unknown' in (err or '') else 'precise'
+def late_settled(rows, now_ms, seen_ids, cum=0.0, window_min=20):
+    # P1-2 mirror of settled_reconcile pickSettled + dedup accumulate
+    seen = set(seen_ids); added = 0
+    for r in rows:
+        paid = r.get('minerPaid') or 0
+        paid = paid / 1e18 if paid > 1e6 else paid
+        if not (paid > 0 and (r.get('status') == 'settled' or r.get('paymentStatus') == 'PAID')): continue
+        ts = r.get('updatedAt') or 0
+        if not ts or now_ms - ts > window_min * 60000: continue
+        if r['channelId'] in seen: continue
+        seen.add(r['channelId']); cum += paid; added += 1
+    return round(cum, 10), added, cum >= 0.425
+def exception_consumed(result):
+    # P1-3: only real results consume; guard-blocked/zero-fee rotate keep it
+    return result in ('settled','capacity-burn','OfferNonceUsed-burn','opened-unsettled-burn','outcome-unknown-no-charge','inclusion-fate-stop','failed-attempt')
+def chunked_parse(resp_body):
+    # P2-6 mirror of claim_direct guard
+    out, r = '', resp_body
+    while True:
+        i = r.find('\r\n')
+        try: n = int(r[:i], 16) if i >= 0 else float('nan')
+        except Exception: n = float('nan')
+        import math
+        if i < 0 or not math.isfinite(n) or n <= 0: break
+        out += r[i+2:i+2+n]; r = r[i+2+n+2:]
+    return out
+_SDK_KNOWN = _re.compile(r'sdk timeout.*patch (already present|applied)', _re.I)
+def sdk_line_known(line): return bool(_SDK_KNOWN.search(line))
 
 cases = [
     ('bal5 @70x single opens (newcomer grant)', single_open(5, 70), True),
@@ -353,6 +393,41 @@ cases = [
     ('rpc420 late reconcile balance up no scan', late_reconcile(2.07, 12.07, True), False),
     ('rpc420 outer 1080 covers watch420+settle450', outer_timeout_ok(420, 450, 1080), True),
     ('rpc420 outer 660 would self-kill', outer_timeout_ok(420, 450, 660), False),
+    # AUDIT7 cases (2026-12-27)
+    ('audit7 cause capacity precise not opened', cause_branch('offer open outcome unknown [flop-cause message=MinerCapacityFullyReserved]'), 'precise'),
+    ('audit7 cause OfferNonceUsed precise', cause_branch('outcome unknown OfferNonceUsed'), 'precise'),
+    ('audit7 cause BadNonce precise rotate', cause_branch('outcome unknown BadNonce'), 'precise'),
+    ('audit7 cause Priority too low precise', cause_branch('outcome unknown Priority is too low'), 'precise'),
+    ('audit7 cause era expired precise', cause_branch('outcome unknown era expired'), 'precise'),
+    ('audit7 cause ancient birth precise', cause_branch('outcome unknown ancient birth block'), 'precise'),
+    ('audit7 cause State discarded precise ALERT path', cause_branch('outcome unknown State already discarded'), 'precise'),
+    ('audit7 cause no-offer precise', cause_branch('outcome unknown no live signed offer'), 'precise'),
+    ('audit7 bare outcome unknown opened branch', cause_branch('offer open outcome unknown'), 'opened'),
+    ('audit7 settled overrides known error text', cause_branch('MinerCapacityFullyReserved', settled=True), 'opened'),
+    ('audit7 minerPaid overrides known error text', cause_branch('BadNonce', miner_paid=0.4675), 'opened'),
+    ('audit7 late settled PAID accumulates+locks', late_settled([{'channelId':'0xa','status':'settled','paymentStatus':'PAID','minerPaid':467500000000000000,'updatedAt':1000000}], 1000000+300000, []), (0.4675, 1, True)),
+    ('audit7 late settled dedup by channel id', late_settled([{'channelId':'0xa','status':'settled','paymentStatus':'PAID','minerPaid':467500000000000000,'updatedAt':1000000}], 1000000+300000, ['0xa']), (0.0, 0, False)),
+    ('audit7 late settled old row ignored', late_settled([{'channelId':'0xa','status':'settled','paymentStatus':'PAID','minerPaid':467500000000000000,'updatedAt':1000000}], 1000000+21*60000, []), (0.0, 0, False)),
+    ('audit7 late settled open row ignored', late_settled([{'channelId':'0xa','status':'open','paymentStatus':'LOCKED','minerPaid':None,'updatedAt':1000000}], 1000000+300000, []), (0.0, 0, False)),
+    ('audit7 late settled small accumulates no lock', late_settled([{'channelId':'0xa','status':'settled','paymentStatus':'PAID','minerPaid':200000000000000000,'updatedAt':1000000}], 1000000+300000, [], cum=0.1), (0.3, 1, False)),
+    ('audit7 exception settled consumes', exception_consumed('settled'), True),
+    ('audit7 exception capacity burn consumes', exception_consumed('capacity-burn'), True),
+    ('audit7 exception outcome unknown consumes', exception_consumed('outcome-unknown-no-charge'), True),
+    ('audit7 exception inclusion stop consumes', exception_consumed('inclusion-fate-stop'), True),
+    ('audit7 exception guard-blocked keeps', exception_consumed('unlock-hold'), False),
+    ('audit7 exception empty pool keeps', exception_consumed('no-candidate'), False),
+    ('audit7 exception zero-fee rotate keeps', exception_consumed('no-live-offer'), False),
+    ('audit7 burn limit bal12 remaining1 =1', burn_limit(12.07, top_fee=True, remaining=1), 1),
+    ('audit7 burn limit bal12 remaining2 =2', burn_limit(12.07, top_fee=True, remaining=2), 2),
+    ('audit7 burn limit bal12 not top-fee =2', burn_limit(12.07, top_fee=False, remaining=1), 2),
+    ('audit7 burn limit bal5 =1', burn_limit(5.0), 1),
+    ('audit7 chunked normal parse', chunked_parse('5\r\nhello\r\n0\r\n\r\n'), 'hello'),
+    ('audit7 chunked truncated no CRLF breaks', chunked_parse('hello-no-crlf'), ''),
+    ('audit7 chunked zero chunk breaks', chunked_parse('0\r\n\r\n'), ''),
+    ('audit7 sdk new wording known', sdk_line_known('sdk timeout+fee+tip+era+watch420+cause patch already present: turn 240_000'), True),
+    ('audit7 sdk applied wording known', sdk_line_known('sdk timeout+fee+tip+era+watch420+cause patch applied: turn 240_000'), True),
+    ('audit7 sdk old wording known', sdk_line_known('sdk timeout+fee patch already present'), True),
+    ('audit7 sdk patch failure not known', sdk_line_known('WARN sdk timeout patch: pattern mismatch in direct-session.js'), False),
 ]
 bad = 0
 for name, got, want in cases:

@@ -40,7 +40,7 @@
     "parallelWhileMultiturn": 1,
     "mode": "unlock-only"
   },
-  "updated": "2026-12-25",
+  "updated": "2026-12-27",
   "version": 2,
   "voucher": {
     "gnCoefficient": 2e-08,
@@ -218,5 +218,25 @@
     "outerTimeoutSecs": 1080,
     "outerRule": "daily_run session timeout -k 30 660 -> 1080 (420s inclusion + 300-450s inference/settle must not be self-killed mid-settlement)",
     "lateReconcile": "balance drop>0.3 vs PREV_BAL triggers channel_discover scan regardless of open-channels.txt non-empty (late-landing untracked channel beside a tracked one was invisible); discover dedups tracked ids"
+  },
+  "audit7": {
+    "date": "2026-12-27",
+    "causePriority": "known non-open cause (MinerCapacityFullyReserved/TooManyCapacityReservations/OfferNonceUsed/no live signed offer/BadNonce/Priority is too low/Transaction is outdated/era expired|exhausted/ancient birth/State already discarded) + no settled/minerPaid -> skip channel-opened branch, prune expectedId from open-channels.txt, precise classification below",
+    "lateSettledReconcile": {
+      "trigger": "balance drop>0.3 vs PREV_BAL and no settled-since-grant",
+      "windowMinutes": 20,
+      "needMinerPaidFlop": 0.425,
+      "primary": "flopscan /api/compute-channels?agent=&limit=10 PAID settled minerPaid>0 (verified live 2026-12-27 HTTP 200)",
+      "fallback": "chain computeChannel.Settled events (no agent field) intersect ChannelOpened/ForceOpenRequested agent==us + tracked open-channels ids",
+      "dedup": "channel id in cycle-lock.json reconciledChannelIds; normal settle path records its id too",
+      "bothSourcesFail": "exit 3, keep last-balance, rescan next heartbeat",
+      "helper": "local/settled_reconcile.mjs"
+    },
+    "exceptionConsumeOnResult": "unlock-exception-once armed at fee-check (UNLOCK_EXCEPTION=1), file removed only on settled/real burn/outcome unknown/inclusion-fate stop/failed attempt; zero-fee rotate + guard-blocked runs keep it",
+    "burnLimitLastQuota": "TOP_FEE_UNLOCK and attempts remaining<=1 -> BURN_LIMIT=1 even balance>5.0; 90min burn cooldown only when balance<=5.0 (LOW_BAL_BURN)",
+    "codeRepoFiles": "local/ip_cooldown.py + local/channel_discover.mjs + local/settled_reconcile.mjs prepared in gh-code-push (sanitize-checked, no address/secrets/ports)",
+    "hookWhitelist": "sdk timeout.*patch (already present|applied) wildcard in flop-heartbeat-shadow; multiturn hook has no sdk pattern",
+    "chunkedGuard": "claim_direct.mjs chunked parse breaks on i<0 || !Number.isFinite(n) || n<=0",
+    "promptSync": "scheme-prompt-v30-github.md: shared-tunnel fleet note, cause priority, exception-on-result + late settled reconcile"
   }
 }

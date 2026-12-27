@@ -104,6 +104,22 @@ chk('rpc420 cause logged patch', 'flop-cause' in sdkpatch and 'cause?.code' in s
 chk('rpc420 outer timeout 1080', cfg['rpc420']['outerTimeoutSecs']==1080 and 'timeout -k 30 1080 flop' in daily and 'timeout -k 30 660' not in daily)
 chk('rpc420 late reconcile regardless tracked', 'RPC420 late reconcile' in daily and '[ ! -s "$STATE/open-channels.txt" ] && [ -n "$PREV_BAL" ]' not in daily)
 
+# AUDIT7 (2026-12-27) regression guards
+recon = open('local/settled_reconcile.mjs').read()
+chk('audit7 cause priority list x2 + prune', daily.count('KNOWN_NONOPEN') >= 4 and 'cause priority: known non-open error' in daily and all(x in daily for x in ('MinerCapacityFullyReserved','OfferNonceUsed','no live signed offer','BadNonce','Priority is too low','Transaction is outdated','ancient birth','State already discarded')))
+chk('audit7 cause priority settled guard', 'if settled: sys.exit(0)' in daily and 'if m and not settled:' in daily)
+chk('audit7 late settled reconcile wiring', cfg['audit7']['lateSettledReconcile']['windowMinutes']==20 and 'settled_reconcile.mjs" 20 0.425' in daily and '[ ! -f "$STATE/settled-since-grant" ]' in daily and 'late settled reconcile incomplete' in daily)
+chk('audit7 reconcile flopscan+chain+dedup', 'compute-channels?agent=' in recon and "event.method === 'Settled'" in recon and 'reconciledChannelIds' in recon and 'reconciledChannelIds' in daily and 'process.exit(3)' in recon)
+chk('audit7 exception armed not consumed at fee-check', 'UNLOCK_EXCEPTION="1"' in daily and 'override armed (consumed on attempt result' in daily and daily.count('consume_unlock_exception ') >= 7)
+chk('audit7 burn limit last quota', 'burn limit 1: top-fee failed-burn quota remaining' in daily and 'LOW_BAL_BURN' in daily and 'no 90min cooldown: grant landing' in daily)
+chk('audit7 chunked guard', 'if (i < 0 || !Number.isFinite(n) || n <= 0) break;' in claim and 'if (!n) break;' not in claim)
+chk('audit7 code repo local files present', __import__('os').path.exists('local/ip_cooldown.py') and __import__('os').path.exists('local/channel_discover.mjs') and __import__('os').path.exists('local/settled_reconcile.mjs'))
+import os as _os
+_hook = _os.path.expanduser('~/hooks/scripts/flop-heartbeat-shadow.sh')
+chk('audit7 hook sdk wildcard', (not _os.path.exists(_hook)) or 'sdk timeout.*patch (already present|applied)' in open(_hook).read())
+_prompt = open('scheme-prompt-v30-github.md').read() if _os.path.exists('scheme-prompt-v30-github.md') else ''
+chk('audit7 prompt 3 sentences', (not _prompt) or ('共享隧道域名不做车队合并' in _prompt and '不被外层 outcome unknown 截胡' in _prompt and '一次性 override 拿到尝试结果才消费' in _prompt and '迟到落地的 channel 若已 settled 则补记循环锁' in _prompt))
+
 bad = [n for n, ok in checks if not ok]
 for n, ok in checks: print(('PASS ' if ok else 'FAIL ') + n)
 sys.exit(1 if bad else 0)

@@ -452,6 +452,19 @@ if [ -n "$PREV_BAL" ] && [ "$BAL_AFTER" != "?" ] \
     log "WARN channel discover incomplete (rc=$DISCOVER_RC); keeping last-balance so next heartbeat rescans"
     DISCOVER_INCOMPLETE=1
   fi
+  # AUDIT7 P1-2 late settled reconciliation: the late-landing channel may
+  # already be settled/Closed (discover only finds Open), leaving
+  # cycle-lock/settled-since-grant unwritten and Section 5 paying for a
+  # duplicate unlock. Check recent PAID settled (flopscan, chain Settled
+  # events fallback) and accumulate into cycle-lock, dedup by channel id.
+  if [ ! -f "$STATE/settled-since-grant" ]; then
+    SETTLE_RECON_OUT=$(timeout 180 node "$BASE/local/settled_reconcile.mjs" 20 0.425 2>/dev/null); SETTLE_RECON_RC=$?
+    echo "$SETTLE_RECON_OUT" | tee -a "$LOG"
+    if [ "$SETTLE_RECON_RC" -ne 0 ]; then
+      log "WARN late settled reconcile incomplete (rc=$SETTLE_RECON_RC); keeping last-balance so next heartbeat rescans"
+      DISCOVER_INCOMPLETE=1
+    fi
+  fi
   if [ -s "$STATE/open-channels.txt" ]; then
     run_channel_recover || log "WARN channel timeout recovery failed/timed out"
     BAL_AFTER=$(read_balance)
@@ -638,9 +651,13 @@ sys.exit(0 if mult > 70 else 1)" 2>/dev/null; then
         if [ "$TOP_FEE_UNLOCK" = "1" ]; then
           log "UNLOCK >70x: multiplier ${FEE_MULT}x, direct unlock allowed (no 24h wait); 1 at a time, dynamic escrow, failed-burn quota remaining $TOP_FEE_ATTEMPTS_REMAINING (settled unlock free, grant resets), unlock floor $UNLOCK_FLOOR"
         elif [ -f "$STATE/unlock-exception-once" ]; then
-          rm -f "$STATE/unlock-exception-once"
+          # AUDIT7 P1-3: arm only here; consume on attempt RESULT in the
+          # spend loop (settled/real burn/outcome unknown/inclusion-fate
+          # stop), so UNLOCK HOLD / BURN COOLDOWN / empty pool / runtime
+          # restart cannot silently swallow the one-time override.
+          UNLOCK_EXCEPTION="1"
           TOP_FEE_UNLOCK="1"; TOP_FEE_ATTEMPTS_REMAINING="1"
-          log "UNLOCK EXCEPTION (one-time, SAI approved 2026-12-27): failed-burn cap bypassed for ONE attempt, override consumed; all other guards intact"
+          log "UNLOCK EXCEPTION (one-time, SAI approved 2026-12-27): failed-burn cap bypassed for ONE attempt, override armed (consumed on attempt result, not now); all other guards intact"
         else
           SKIP_SPEND="1"
           log "FEES TOO HIGH: multiplier ${FEE_MULT}x; >70x failed-burn cap reached (${TOP_FEE_ATTEMPTS_REMAINING:-0} remaining; settled unlocks do not count, grant landing or 24h resets); holding balance, retry next run"
@@ -1224,7 +1241,13 @@ PYEOF
   # by rolling-24h remainder (recorded at launch below).
   if [ "${TOP_FEE_UNLOCK:-0}" = "1" ]; then PARALLEL=1; TARGET_CHANNELS=1; log "unlock >70x mode: parallel 1 target 1 failed-burn quota remaining $TOP_FEE_ATTEMPTS_REMAINING (settled unlock free, grant resets)"; fi
   if [ "${RESCUE_MODE:-0}" = "1" ]; then PARALLEL=1; TARGET_CHANNELS=1; MAX_ATTEMPTS=1; log "rescue mode: parallel 1 target 1 max_attempts 1 escrow $RESCUE_ESCROW"; fi
-  BURN_COUNT=0; BURN_LIMIT=2; python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER') <= 5.0 else 1)" 2>/dev/null && BURN_LIMIT=1
+  BURN_COUNT=0; BURN_LIMIT=2; LOW_BAL_BURN=0; python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER') <= 5.0 else 1)" 2>/dev/null && { BURN_LIMIT=1; LOW_BAL_BURN=1; }
+  # AUDIT7 P1-3: last failed-burn quota slot (incl. one-time exception,
+  # which sets remaining=1) = single real burn stops the run, even at
+  # balance >5.0; zero-fee no-offer/BadNonce may still rotate candidates.
+  if [ "${TOP_FEE_UNLOCK:-0}" = "1" ] && [ "${TOP_FEE_ATTEMPTS_REMAINING:-2}" -le 1 ] 2>/dev/null; then
+    BURN_LIMIT=1; log "burn limit 1: top-fee failed-burn quota remaining ${TOP_FEE_ATTEMPTS_REMAINING:-1} (single real burn stops this run)"
+  fi
   TRIED=0; CHANNELS_OPENED=0; CHANNEL_OPENED=false; SPENT_MINER=""; SPENT_MODEL=""; SPENT_ENDPOINT=""
   COMMITTED="0"; FEE_COMMITTED_EST="0"; STOP_SPEND=0
   if [ "$CAND_COUNT" -gt 0 ]; then
@@ -1246,6 +1269,12 @@ d={'high_since':d.get('high_since'),'failed_burns':failed,'cycle_failed_burns':c
 tmp=path+'.tmp'; json.dump(d,open(tmp,'w')); os.replace(tmp,path)
 PYEOF
     }
+    consume_unlock_exception() { # AUDIT7 P1-3: one-time override consumed only on a real attempt result
+      if [ "${UNLOCK_EXCEPTION:-0}" = "1" ]; then
+        rm -f "$STATE/unlock-exception-once"; UNLOCK_EXCEPTION=0
+        log "UNLOCK EXCEPTION consumed on attempt result ($1); override file removed"
+      fi
+    }
     refund_fee_est() { # REVIEW1 P0-2: zero-fee rejection — release this attempt's pre-counted fee estimate
       FEE_COMMITTED_EST=$(python3 -c "print(f\"{max(0.0,float('$FEE_COMMITTED_EST')-float('$EST_OPEN_FEE')-float('$TIP_FLOP')-0.02):.4f}\")")
     }
@@ -1254,9 +1283,11 @@ PYEOF
       log "BURN BREAKER: $1 burn $BURN_COUNT/$BURN_LIMIT this run (balance $BAL_AFTER)"
       if [ "$BURN_COUNT" -ge "$BURN_LIMIT" ]; then
         STOP_SPEND=1
-        if [ "$BURN_LIMIT" = "1" ]; then
+        if [ "${LOW_BAL_BURN:-0}" = "1" ]; then
           python3 -c "import json,time; json.dump({'until':time.time()+5400,'reason':'low-balance burn'},open('$STATE/unlock-burn-cooldown.json','w'))" 2>/dev/null
           log "BURN BREAKER: balance <=5.0 single burn; stopping + 90min cooldown (or switch operator manually)"
+        elif [ "$BURN_LIMIT" = "1" ]; then
+          log "BURN BREAKER: last failed-burn quota slot burned; stopping spend this run (no 90min cooldown: grant landing must re-arm immediately)"
         else
           log "BURN BREAKER: 2 burns; stopping spend this run"
         fi
@@ -1395,15 +1426,61 @@ if new:
         for i in new: f.write(i+'\n')
     print('tracked channel id(s) for timeout recovery:', ', '.join(new))
 PYEOF
+        # AUDIT7 P1-1 cause priority: [flop-cause] appends the raw cause to
+        # the outcome-unknown message; a known non-open error (capacity /
+        # OfferNonceUsed / no-offer / BadNonce / Priority too low /
+        # outdated / era expired / ancient birth / State already
+        # discarded) with no real settled/minerPaid must NOT enter the
+        # channel-opened branch — prune the pre-written expectedId from
+        # open-channels.txt and fall through to precise classification
+        # below (capacity 1h, OfferNonceUsed no cooldown, zero-fee
+        # TRIED-1 rotate, State-discarded ALERT).
+        python3 - "$A_JSON" "$A_ERR" "$STATE/open-channels.txt" <<'PYEOF' 2>/dev/null | tee -a "$LOG"
+import json,sys,re,os
+KNOWN_NONOPEN=r'MinerCapacityFullyReserved|TooManyCapacityReservations|OfferNonceUsed|no live signed offer|BadNonce|Priority is too low|Transaction is outdated|era (expired|exhausted)|ancient birth|State already discarded'
+texts=[]
+for p in sys.argv[1:3]:
+    try: texts.append(open(p).read())
+    except Exception: texts.append('')
+settled=False
+try:
+    d=json.load(open(sys.argv[1]))
+    v=d.get('minerPaid', d.get('miner_paid'))
+    paid=float(v)/1e18 if v is not None and float(v)>1e6 else (float(v) if v is not None else 0.0)
+    settled = d.get('settled') is True or (isinstance(d.get('settle_tx'),str) and d['settle_tx'].startswith('0x')) or paid>0
+except Exception: pass
+m=re.search(KNOWN_NONOPEN, '\n'.join(texts), re.I)
+if m and not settled:
+    ids=set()
+    for t in texts: ids.update(re.findall(r'"channel(?:Id|_id)?"\s*:\s*"(0x[0-9a-fA-F]{64})"', t))
+    out=sys.argv[3]
+    if ids and os.path.exists(out):
+        keep=[l.strip() for l in open(out) if l.strip() and l.strip() not in ids]
+        open(out,'w').write(''.join(k+'\n' for k in keep))
+    print(f"cause priority: known non-open error '{m.group(0)}' with no settled/minerPaid; expectedId pruned from open-channels.txt, falling through to precise classification (not channel-opened)")
+PYEOF
         if python3 - "$A_JSON" "$A_ERR" <<'PYEOF' 2>/dev/null
 import json,sys,re
+KNOWN_NONOPEN=r'MinerCapacityFullyReserved|TooManyCapacityReservations|OfferNonceUsed|no live signed offer|BadNonce|Priority is too low|Transaction is outdated|era (expired|exhausted)|ancient birth|State already discarded'
+texts=[]
+for p in sys.argv[1:3]:
+    try: texts.append(open(p).read())
+    except Exception: texts.append('')
+settled=False
+try:
+    d=json.load(open(sys.argv[1]))
+    v=d.get('minerPaid', d.get('miner_paid'))
+    paid=float(v)/1e18 if v is not None and float(v)>1e6 else (float(v) if v is not None else 0.0)
+    settled = d.get('settled') is True or (isinstance(d.get('settle_tx'),str) and d['settle_tx'].startswith('0x')) or paid>0
+except Exception: pass
+if settled: sys.exit(0)
+if re.search(KNOWN_NONOPEN, '\n'.join(texts), re.I): sys.exit(1)
 try:
     d=json.load(open(sys.argv[1]))
     keys=('channelId','channel_id','channel','channelAddress','channel_address')
-    if any(d.get(k) for k in keys) or d.get('settled') or d.get('minerPaid'): sys.exit(0)
+    if any(d.get(k) for k in keys): sys.exit(0)
 except Exception: pass
-try: err=open(sys.argv[2]).read()
-except Exception: err=''
+err=texts[1]
 sys.exit(0 if (re.search(r'"channel"\s*:\s*"0x[0-9a-fA-F]+"', err) or 'outcome unknown' in err) else 1)
 PYEOF
         then
@@ -1429,8 +1506,8 @@ PYEOF
             miner_cooldown_record "$A_MINER" ok
             # Cycle-lock marker: cumulative minerPaid since grant; lock only
             # once it crosses 0.425 (small settled spends may accumulate).
-            python3 - "$A_JSON" "$A_ESCROW" "$STATE/cycle-lock.json" "$STATE/settled-since-grant" "$CYCLE_LOCK_MIN_MINER_PAID" <<'PYEOF' 2>/dev/null | tee -a "$LOG"
-import json,sys,time,os
+            python3 - "$A_JSON" "$A_ESCROW" "$STATE/cycle-lock.json" "$STATE/settled-since-grant" "$CYCLE_LOCK_MIN_MINER_PAID" "$A_ERR" <<'PYEOF' 2>/dev/null | tee -a "$LOG"
+import json,sys,time,os,re
 ajson,escrow,lockp,flagp,need=sys.argv[1],float(sys.argv[2]),sys.argv[3],sys.argv[4],float(sys.argv[5])
 paid=None
 try:
@@ -1443,12 +1520,19 @@ if not paid: paid=escrow*0.85  # strictly settled but amount unreported/0: 85% m
 try: cur=json.load(open(lockp))
 except Exception: cur={}
 cum=float(cur.get('cumulativeMinerPaid',0))+paid
-out={'cumulativeMinerPaid':round(cum,10),'settledAt':cur.get('settledAt')}
+# AUDIT7 P1-2 dedup: record this channel id so late settled reconcile
+# never double-counts a settle already accumulated here.
+_ids=set(cur.get('reconciledChannelIds') or [])
+for _p in (ajson, sys.argv[6] if len(sys.argv)>6 else ''):
+    try: _ids.update(re.findall(r'"channel(?:Id|_id)?"\s*:\s*"(0x[0-9a-fA-F]{64})"', open(_p).read()))
+    except Exception: pass
+out={'cumulativeMinerPaid':round(cum,10),'settledAt':cur.get('settledAt'),'reconciledChannelIds':sorted(_ids)[-20:]}
 if cum>=need and not out['settledAt']: out['settledAt']=int(time.time())
 tmp=lockp+'.tmp'; json.dump(out,open(tmp,'w')); os.replace(tmp,lockp)
 if cum>=need: open(flagp,'a').close(); os.utime(flagp,None)
 print(f"cycle lock: settled minerPaid~{paid:.4f} cumulative {cum:.4f} (need {need}); {'LOCKED until refill lands if balance<10' if cum>=need else 'not yet unlocked, may spend again'}")
 PYEOF
+            consume_unlock_exception settled
             STOP_SPEND=1; log "unlock settled; stopping single-turn this run (batch1: cumulative minerPaid check next run, refill/multi-turn only)"
             if [ "${TOP_FEE_UNLOCK:-0}" = "1" ]; then STOP_SPEND=1; log "top-fee unlock settled; stopping (refill unlock is the goal, back to 70x gate)"; fi
             if [ "${RESCUE_MODE:-0}" = "1" ]; then STOP_SPEND=1; log "rescue settled; stopping (refill unlocked, normal rules resume)"; fi
@@ -1471,9 +1555,11 @@ if ids and os.path.exists(out):
     keep=[l.strip() for l in open(out) if l.strip() and l.strip() not in ids]
     open(out,'w').write(''.join(k+'\n' for k in keep))
 PYEOF
+            consume_unlock_exception outcome-unknown-no-charge
             log "miner $A_MINER outcome unknown unsettled but balance not charged (pre-open $BAL_AFTER now $OUTCOME_BAL_NOW drop<0.5); no failed burn, no cooldown, STOP_SPEND this run, next heartbeat reconciles"
             STOP_SPEND=1
           else
+            consume_unlock_exception opened-unsettled-burn
             record_burn_submission  # opened-unsettled = fee burned, no settled unlock: failed burn (outcome unknown only reaches here when balance drop>=0.5 or balance unreadable)
             miner_cooldown_record "$A_MINER" fail
             if [ "${RESCUE_MODE:-0}" = "1" ]; then STOP_SPEND=1; log "rescue channel opened unsettled; stopping, escrow tracked for refund"; fi
@@ -1494,6 +1580,7 @@ PYEOF
         if grep -Eq 'MinerCapacityFullyReserved|TooManyCapacityReservations' "$A_JSON" "$A_ERR" 2>/dev/null; then
           miner_cooldown_record "$A_MINER" capacity
           log "miner $A_MINER capacity full (no channel opened, open fee burned); cooled 1h, replacement candidate next batch"
+          consume_unlock_exception capacity-burn
           burn_breaker capacity  # supp4: capacity counts in burn breaker + 24h failed cap, NOT miner consecutive-failure cooldown (1h capacity cooldown only); no duplicate bal<10 stop
           if [ "${TOP_FEE_UNLOCK:-0}" != "1" ] && [ "${RESCUE_MODE:-0}" != "1" ]; then TRIED=$((TRIED-1)); fi; [ "${RESCUE_MODE:-0}" = "1" ] && STOP_SPEND=1
           if python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER') < $CYCLE_LOCK_BELOW else 1)" 2>/dev/null; then STOP_SPEND=1; log "cycle lock: balance $BAL_AFTER < $CYCLE_LOCK_BELOW failed attempt; stopping spend this run (no escrow locked, retry next heartbeat)"; fi
@@ -1505,6 +1592,7 @@ PYEOF
           # 2-12h cooldown x6. Not a miner fault: no cooldown, attempt
           # refunded, next candidate. Open fee may still burn.
           log "miner $A_MINER OfferNonceUsed (stale offer, no channel); not a failure, no cooldown, replacement candidate next batch"
+          consume_unlock_exception OfferNonceUsed-burn
           burn_breaker OfferNonceUsed
           if [ "${TOP_FEE_UNLOCK:-0}" != "1" ] && [ "${RESCUE_MODE:-0}" != "1" ]; then TRIED=$((TRIED-1)); fi; [ "${RESCUE_MODE:-0}" = "1" ] && STOP_SPEND=1
           if python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER') < $CYCLE_LOCK_BELOW else 1)" 2>/dev/null; then STOP_SPEND=1; log "cycle lock: balance $BAL_AFTER < $CYCLE_LOCK_BELOW failed attempt; stopping spend this run (no escrow locked, retry next heartbeat)"; fi
@@ -1549,9 +1637,11 @@ PYEOF
           else
             log "miner $A_MINER timeout waiting for inclusion (extrinsic may still land within era 256); no cooldown, no failed burn, STOP_SPEND this run, next heartbeat reconciles"
           fi
+          consume_unlock_exception inclusion-fate-stop
           TRIED=$((TRIED-1)); refund_fee_est; STOP_SPEND=1
           continue
         fi
+        consume_unlock_exception failed-attempt
         miner_cooldown_record "$A_MINER" fail
         log "no channel opened with miner $A_MINER (rejected / no offer / unreachable); replacement candidate next batch"
         if [ "${RESCUE_MODE:-0}" = "1" ]; then STOP_SPEND=1; log "rescue attempt failed; stopping, wait for refund / lower fee (no retry chain)"; fi
