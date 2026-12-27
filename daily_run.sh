@@ -632,6 +632,10 @@ mult=float('$FEE_MULT')
 sys.exit(0 if mult > 70 else 1)" 2>/dev/null; then
         if [ "$TOP_FEE_UNLOCK" = "1" ]; then
           log "UNLOCK >70x: multiplier ${FEE_MULT}x, direct unlock allowed (no 24h wait); 1 at a time, dynamic escrow, failed-burn quota remaining $TOP_FEE_ATTEMPTS_REMAINING (settled unlock free, grant resets), unlock floor $UNLOCK_FLOOR"
+        elif [ -f "$STATE/unlock-exception-once" ]; then
+          rm -f "$STATE/unlock-exception-once"
+          TOP_FEE_UNLOCK="1"; TOP_FEE_ATTEMPTS_REMAINING="1"
+          log "UNLOCK EXCEPTION (one-time, SAI approved 2026-12-27): failed-burn cap bypassed for ONE attempt, override consumed; all other guards intact"
         else
           SKIP_SPEND="1"
           log "FEES TOO HIGH: multiplier ${FEE_MULT}x; >70x failed-burn cap reached (${TOP_FEE_ATTEMPTS_REMAINING:-0} remaining; settled unlocks do not count, grant landing or 24h resets); holding balance, retry next run"
@@ -1425,8 +1429,29 @@ PYEOF
             STOP_SPEND=1; log "unlock settled; stopping single-turn this run (batch1: cumulative minerPaid check next run, refill/multi-turn only)"
             if [ "${TOP_FEE_UNLOCK:-0}" = "1" ]; then STOP_SPEND=1; log "top-fee unlock settled; stopping (refill unlock is the goal, back to 70x gate)"; fi
             if [ "${RESCUE_MODE:-0}" = "1" ]; then STOP_SPEND=1; log "rescue settled; stopping (refill unlocked, normal rules resume)"; fi
+          elif grep -Eiq 'outcome unknown' "$A_JSON" "$A_ERR" 2>/dev/null && OUTCOME_BAL_NOW=$(read_balance) && python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER')-float('$OUTCOME_BAL_NOW') < 0.5 else 1)" 2>/dev/null; then
+            # OUTCOME-UNKNOWN NO-CHARGE (SAI 2026-12-27): outcome unknown +
+            # unsettled + live balance drop vs pre-open <0.5 = open tx did
+            # not land, nothing burned. Do NOT record failed-burn (was
+            # eating the 24h quota and locking the whole day, 3x in 2 days)
+            # and do NOT cool the miner. STOP this round only (late-landing
+            # double-open guard); next heartbeat confirms no charge.
+            # Prune this attempt's channel id from timeout tracking.
+            python3 - "$A_JSON" "$A_ERR" "$STATE/open-channels.txt" <<'PYEOF' 2>/dev/null
+import re,sys,os
+ids=set()
+for p in sys.argv[1:3]:
+    try: ids.update(re.findall(r'"channel(?:Id|_id)?"\s*:\s*"(0x[0-9a-fA-F]{64})"', open(p).read()))
+    except Exception: pass
+out=sys.argv[3]
+if ids and os.path.exists(out):
+    keep=[l.strip() for l in open(out) if l.strip() and l.strip() not in ids]
+    open(out,'w').write(''.join(k+'\n' for k in keep))
+PYEOF
+            log "miner $A_MINER outcome unknown unsettled but balance not charged (pre-open $BAL_AFTER now $OUTCOME_BAL_NOW drop<0.5); no failed burn, no cooldown, STOP_SPEND this run, next heartbeat reconciles"
+            STOP_SPEND=1
           else
-            record_burn_submission  # opened-unsettled = fee burned, no settled unlock: failed burn
+            record_burn_submission  # opened-unsettled = fee burned, no settled unlock: failed burn (outcome unknown only reaches here when balance drop>=0.5 or balance unreadable)
             miner_cooldown_record "$A_MINER" fail
             if [ "${RESCUE_MODE:-0}" = "1" ]; then STOP_SPEND=1; log "rescue channel opened unsettled; stopping, escrow tracked for refund"; fi
             if python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER') < $CYCLE_LOCK_BELOW else 1)" 2>/dev/null; then

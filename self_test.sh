@@ -110,6 +110,11 @@ def inclusion_fate(msg):
     if _re.search(r'era (expired|exhausted)|ancient birth', msg, _re.I): return 'dead-continue'
     if _re.search(r'timeout waiting for inclusion|State already discarded', msg, _re.I): return 'unresolved-stop'
     return None
+def outcome_unknown_action(pre_open, now):
+    # OUTCOME-UNKNOWN NO-CHARGE mirror: drop<0.5 stop-round no burn/cooldown
+    try: drop = pre_open - float(now)
+    except Exception: return 'burn'
+    return 'stop-no-burn' if drop < 0.5 else 'burn'
 def fallback_gate(escrow, remaining, recent_min, sr, cap_pos5):
     if escrow > 1.0 and remaining < 1.50:
         return recent_min is not None and recent_min <= 30 and sr is not None and sr >= 0.95 and cap_pos5 >= 4
@@ -322,6 +327,11 @@ cases = [
     ('fix6 no_think qwen3 yes', no_think('qwen/qwen3-14b'), True),
     ('fix6 no_think qwen2.5 no', no_think('qwen/qwen2.5-14b-instruct'), False),
     ('fix6 no_think deepseek no', no_think('deepseek-ai/deepseek-v4.1-flash-1017'), False),
+    ('outcome drop0 stop-no-burn', outcome_unknown_action(12.0665, 12.0665), 'stop-no-burn'),
+    ('outcome drop0.3 stop-no-burn', outcome_unknown_action(12.0665, 11.7665), 'stop-no-burn'),
+    ('outcome drop1.6 burn', outcome_unknown_action(12.0665, 10.4665), 'burn'),
+    ('outcome drop0.5 exactly burn', outcome_unknown_action(12.0, 11.5), 'burn'),
+    ('outcome balance unreadable burn', outcome_unknown_action(12.0, '?'), 'burn'),
 ]
 bad = 0
 for name, got, want in cases:

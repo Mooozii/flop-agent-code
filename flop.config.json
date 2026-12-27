@@ -204,5 +204,9 @@
     "fleetKey": "shared tunnel domains (trycloudflare/duckdns/runpod/ngrok-free/serveo/loca.lt/lhr.life) return None; numbered prefix m51.flopmesh.com -> m#.flopmesh.com; daily+cap_history identical",
     "noThink": "/no_think only when model contains qwen3 (case-insensitive)",
     "hayesModelCheck": "2026-12-25 live: ep-hayes model values 500/500 exactly match gateway canonical_slug set; genesis matches"
+  },
+  "outcomeUnknown": {
+    "date": "2026-12-27",
+    "rule": "outcome unknown + unsettled: live balance recheck; drop vs pre-open <0.5 = no failed-burn, no miner cooldown, STOP_SPEND stop round, prune timeout tracking; drop>=0.5 (or balance unreadable) = record failed-burn + cooldown + timeout tracking"
   }
 }

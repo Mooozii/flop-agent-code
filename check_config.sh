@@ -96,6 +96,7 @@ chk('fix6 spread same-tier only', 'max(_head_n, 8)' not in probe and '_shuffle_n
 chk('fix6 fleet shared tunnel None', all(x in daily and x in cap for x in ('trycloudflare.com','duckdns.org','runpod.net','ngrok-free.app','serveo.net','loca.lt','lhr.life')) and "_SHARED_TUNNEL" in daily and "_SHARED_TUNNEL" in cap)
 chk('fix6 fleet numbered prefix', "re.sub(r'\\d+', '#', parts[0])" in cap and "_re_fleet.sub(r'\\d+', '#', parts[0])" in daily)
 chk('fix6 no_think qwen3 only', '*qwen3*) prompt_text=' in daily)
+chk('outcome unknown no-charge', 'OUTCOME-UNKNOWN NO-CHARGE' in daily and "drop<0.5" in daily and 'no failed burn, no cooldown, STOP_SPEND' in daily and cfg['outcomeUnknown']['rule'].startswith('outcome unknown'))
 
 bad = [n for n, ok in checks if not ok]
 for n, ok in checks: print(('PASS ' if ok else 'FAIL ') + n)
