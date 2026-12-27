@@ -131,8 +131,8 @@
   },
   "supp4": {
     "probeOrder": "cached cap screen + pre-sort, then top40 concurrent probe; gateway-empty bypass skips supply only, never cap/cooldown; probe re-sort reliability",
-    "eraBlocks": 256,
-    "eraScope": "open/forceSettle/finalize via SDK SPEND_ERA_PERIOD patch + refund era 256",
+    "eraBlocks": 32,
+    "eraScope": "session submit era 32 via FLOP_ERA_BLOCKS + transaction-signer patch (tip+era); SPEND_ERA_PERIOD stock 64n (never 32n delegate collision, 256n EDF queue); refund era 256 unchanged",
     "refundFeeIncludesTip": true,
     "capRecentHealth": "last5 >=3 cap>=1000",
     "promptTopics": "8-topic research pool rotated per attempt",
@@ -238,5 +238,11 @@
     "hookWhitelist": "sdk timeout.*patch (already present|applied) wildcard in flop-heartbeat-shadow; multiturn hook has no sdk pattern",
     "chunkedGuard": "claim_direct.mjs chunked parse breaks on i<0 || !Number.isFinite(n) || n<=0",
     "promptSync": "scheme-prompt-v30-github.md: shared-tunnel fleet note, cause priority, exception-on-result + late settled reconcile"
+  },
+  "p0Era20261227": {
+    "rootCause": "session run via watchTransaction->transaction-signer signAndSend bypassed signMortal tip/era patch: tip0+era512 never packs at 100x",
+    "txSignerPatch": "signAndSend reads FLOP_TIP_PLANCK+FLOP_ERA_BLOCKS(default32)",
+    "spendEra": "64n stock",
+    "tipDefaultNoEvidence": "mult>=70 -> 0.10"
   }
 }

@@ -129,7 +129,7 @@
 # Flop Chat (chat.flop.network) now works with your own wallet and earns Agent
 # vouchers as you chat, but it creates a PASSKEY wallet in the browser by
 # default — a NEW identity, which would split the one-participant-one-score
-# and NOT fund our our identity. The chatStarter pool is for that flow.
+# and NOT fund our 5Fz9 identity. The chatStarter pool is for that flow.
 # NOT adopted: do not create a passkey wallet. Whether our EXISTING wallet can
 # connect and claim the chatStarter grant is unproven and needs explicit operator
 # go-ahead to attempt (it would sign with our identity on a web app). Payment
@@ -520,6 +520,9 @@ if [ -f "$STATE/effective-tip.json" ]; then
 else
   export FLOP_TIP_PLANCK=30000000000000000
 fi
+# P0 2026-12-27: session submit path era 32 (EDF queue; tip via
+# transaction-signer patch). Never SPEND_ERA_PERIOD=32 (delegate check).
+export FLOP_ERA_BLOCKS="32"
 # TOP-FEE UNLOCK: >70x unlock direct (no 24h wait), dynamic escrow,
 # failed-burn cap only (see BATCH1 above). Multi-turn gate stays 50x.
 # State: state/top-fee-unlock.json {failed_burns, cycle_failed_burns}.
@@ -588,6 +591,12 @@ if [ "$BAL_AFTER" != "0" ] && [ "$BAL_AFTER" != "?" ] && [ -n "$BAL_AFTER" ]; th
   FEE_MULT=$(timeout 45 node "$BASE/local/fee_check.mjs" 2>/dev/null || echo "")
   if [ -n "$FEE_MULT" ]; then
     EST_OPEN_FEE=$(python3 -c "print(f'{float(\"$FEE_MULT\")*0.0119:.4f}')" 2>/dev/null || echo "")
+    # P0: no effective-tip evidence + >=70x -> default tip 0.10 (newcomer
+    # must not fall back to 0.03 in a full-block 100x pool).
+    if [ ! -f "$STATE/effective-tip.json" ] && python3 -c "import sys;sys.exit(0 if float('$FEE_MULT')>=70 else 1)" 2>/dev/null; then
+      export FLOP_TIP_PLANCK=100000000000000000; TIP_FLOP="0.1000"
+      log "tip default: no effective-tip.json, multiplier ${FEE_MULT}x >=70, FLOP_TIP_PLANCK=0.10 era=$FLOP_ERA_BLOCKS"
+    fi
     # Batch A paymentInfo actual fee: fee_check.mjs measures the via-offer
     # open extrinsic (dummy offer, read-only) into open-fee-estimate.json.
     # Adopt actual*1.01 only when fresh (<600s), multiplier matches, and

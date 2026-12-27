@@ -54,7 +54,7 @@ chk('refund safety guards', cfg.get('refundSafety',{}).get('tipCapFlop')==0.10 a
 probe = open('local/miner_probe.py').read(); sdkpatch = open('apply_sdk_timeout_patch.sh').read()
 chk('supp4 probe after cap top40', 'miner_probe.py" "$STATE/candidates.json" 40' in daily and 'ORDER IS cap-screen' in daily and 'never' in daily.split('ORDER IS cap-screen')[1][:300])
 chk('supp4 probe reliability resort', 'reliable = 0 if sr >= 0.95' in probe and 'model_b * sr' not in probe)
-chk('supp4 era256 all key txs', cfg.get('supp4',{}).get('eraBlocks')==256 and 'SPEND_ERA_PERIOD = 256n' in sdkpatch and 'era: ERA_BLOCKS' in timeout)
+chk('p0 era32 tx-signer', cfg.get('supp4',{}).get('eraBlocks')==32 and 'dist/transaction-signer.js' in sdkpatch and 'FLOP_ERA_BLOCKS' in sdkpatch and 'SPEND_ERA_PERIOD = 64n' in sdkpatch and 'FLOP_ERA_BLOCKS="32"' in daily)
 chk('supp4 cap recent health 3of5', cfg['capScreening'].get('recent5MinCapPos')==3 and "s.get('capPos5', 0) >= 3" in daily and "'capPos5'" in cap)
 chk('supp4 candidate filter formula', 'cheap_cap = min(1.0, bal - reserve - fee_v - tip_v - 0.02)' in daily)
 # REVIEW1 (2026-12-25) regression guards

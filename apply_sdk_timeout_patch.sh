@@ -41,12 +41,12 @@ edits = [
     ("dist/compute-channel/flop-submitter.js",
      "const options = { nonce: accountNonce.toString(), blockHash: checkpoint ? eraHash : head, era };",
      "const options = { nonce: accountNonce.toString(), blockHash: checkpoint ? eraHash : head, era, tip: BigInt(process.env.FLOP_TIP_PLANCK || \"0\") };"),
-    # Supp4 2026-12-25: era 256 for all key txs (open/forceSettle/finalize
-    # via signMortal). Default SPEND_ERA_PERIOD 64 expired in pool at 100x
-    # (ancient birth block on refund; same risk on open/forceSettle).
+    # P0 2026-12-27: SPEND_ERA_PERIOD stays stock 64n. 256n queues ~10min
+    # in EDF pool; 32n collides LOCAL_DELEGATE_ERA_PERIOD exact-tip check.
+    # Migration edit below rewrites a previously patched 256n back to 64n.
     ("dist/compute-channel/flop-submitter.js",
-     "export const SPEND_ERA_PERIOD = 64n;",
-     "export const SPEND_ERA_PERIOD = 256n;"),
+     "export const SPEND_ERA_PERIOD = 256n;",
+     "export const SPEND_ERA_PERIOD = 64n;"),
     ("dist/compute-channel/fee-guard.js",
      "export const DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW = 50n * FEE_MULTIPLIER_SCALE;",
      "export const DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW = 100n * FEE_MULTIPLIER_SCALE;"),
@@ -62,6 +62,12 @@ edits = [
     ("dist/compute-channel/direct-session.js",
      'throw new DirectSessionError("open submission outcome unknown; retain the original intent and reconcile before retrying", preparedId, { cause });',
      'console.error(`[flop-cause] force open cause code=${cause?.code ?? cause?.name ?? "unknown"} status=${cause?.status ?? ""} txHash=${cause?.txHash ?? ""} message=${cause instanceof Error ? cause.message : String(cause)}`); throw new DirectSessionError(`open submission outcome unknown; retain the original intent and reconcile before retrying [cause code=${cause?.code ?? cause?.name ?? "unknown"} status=${cause?.status ?? ""} txHash=${cause?.txHash ?? ""} message=${cause instanceof Error ? cause.message : String(cause)}]`, preparedId, { cause });'),
+    # P0 2026-12-27: session run submits via chain.submit ->
+    # watchTransaction -> transaction-signer signAndSend, NOT signMortal.
+    # Unpatched = tip 0 + default era 512, never packs at 100x.
+    ("dist/transaction-signer.js",
+     'export function signAndSend(tx, account, callback) {\n    return isExternalSigner(account)\n        ? tx.signAndSend(account.address, { signer: account.signer }, callback)\n        : tx.signAndSend(account, callback);\n}',
+     'export function signAndSend(tx, account, callback) {\n    const tip = BigInt(process.env.FLOP_TIP_PLANCK || "0");\n    const era = Number(process.env.FLOP_ERA_BLOCKS || "32");\n    const opts = { ...(tip > 0n ? { tip } : {}), ...(era > 0 ? { era } : {}) };\n    return isExternalSigner(account)\n        ? tx.signAndSend(account.address, { signer: account.signer, ...opts }, callback)\n        : tx.signAndSend(account, opts, callback);\n}'),
 ]
 files = {}
 for rel, old, new in edits:
@@ -91,9 +97,9 @@ if changed:
         tmp = p + ".timeout-patch.tmp"
         open(tmp, "w").write(s)
         os.replace(tmp, p)
-    print("sdk timeout+fee+tip+era+watch420+cause patch applied: turn 240_000, settlement cap 420000n, watch 420_000, fee ceiling 100x, tip env FLOP_TIP_PLANCK, era 256, cause logged")
+    print("sdk timeout+fee+tip+era+watch420+cause patch applied: turn 240_000, settlement cap 420000n, watch 420_000, fee ceiling 100x, tip env FLOP_TIP_PLANCK, era64/32, tx-signer tip+era, cause logged")
 else:
-    print("sdk timeout+fee+tip+era+watch420+cause patch already present: turn 240_000, settlement cap 420000n, watch 420_000, fee ceiling 100x, tip env FLOP_TIP_PLANCK, era 256, cause logged")
+    print("sdk timeout+fee+tip+era+watch420+cause patch already present: turn 240_000, settlement cap 420000n, watch 420_000, fee ceiling 100x, tip env FLOP_TIP_PLANCK, era64/32, tx-signer tip+era, cause logged")
 PY
 rc=$?
 [ $rc -ne 0 ] && exit $rc
@@ -103,4 +109,5 @@ node --check "$SDK_DIR/dist/compute-channel/fee-guard.js" || exit 3
 node --check "$SDK_DIR/dist/compute-channel/flop-submitter.js" || exit 3
 node --check "$SDK_DIR/dist/watch-transaction.js" || exit 3
 node --check "$SDK_DIR/dist/compute-channel/direct-session.js" || exit 3
+node --check "$SDK_DIR/dist/transaction-signer.js" || exit 3
 exit 0
