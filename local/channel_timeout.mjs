@@ -183,9 +183,9 @@ async function unresolvedGuard() {
     if (Number.isFinite(recNonce) && chainNonce > recNonce) continue; // landed or replaced; channel-state check decides
     // REVIEW1 P0-4: legacy records may carry deathBlock:null (head read
     // failed pre-fix); derive from birthBlock, else fall back to age —
-    // era 256 blocks (~512s) means a >1h-old tx with un-advanced nonce
+    // refund era 64 blocks (~128s) means a >1h-old tx with un-advanced nonce
     // can never land. Null must not block refunds forever.
-    const death = u.deathBlock || (u.birthBlock ? u.birthBlock + 256 : null);
+    const death = u.deathBlock || (u.birthBlock ? u.birthBlock + 64 : null);
     if (death && finNum > death && chainNonce === recNonce) continue; // provably dead
     if (!death && chainNonce === recNonce && u.ts && Date.now() - Date.parse(u.ts) > 3600e3) continue; // era long expired
     return { ok: false, reason: `unresolved refund tx channel=${u.channelId} nonce=${u.accountNonce} deathBlock=${u.deathBlock} finalized=${finNum} chainNonce=${chainNonce}; waiting, no new submission (double-on-chain guard)` };
@@ -216,7 +216,7 @@ async function submitTimeout(channelId, ch) {
   // submission record all happen INSIDE the tx lock. Pre-fix they ran
   // before it: a nonce read could go stale while waiting for the lock, a
   // lock timeout left a submission record with no result (unresolvedGuard
-  // then blocked refunds for 256 blocks), and a failed head read wrote
+  // then blocked refunds for its era), and a failed head read wrote
   // deathBlock:null which blocked refunds forever. Unreadable nonce/head
   // now aborts with NO record written. The result record is written here
   // exactly once (finally), never by callers.
@@ -227,11 +227,13 @@ async function submitTimeout(channelId, ch) {
       const guard = await unresolvedGuard();
       if (!guard.ok) { console.log('  ' + guard.reason); return { ok: false, channelId, error: 'unresolved-guard: ' + guard.reason, guarded: true }; }
       const call = timeoutCall(channelId, ch);
-      // SAFETY 2026-12-25: explicit on-chain nonce (accountNextIndex is
-      // pool-aware and flipped 529->528->529 across attempts) and era 256
-      // blocks (default 64 @ ~2s/block expired during pool wait -> ancient
-      // birth block rejection).
-      const ERA_BLOCKS = 256;
+      // Explicit on-chain nonce (accountNextIndex is pool-aware and
+      // flipped 529->528->529 across attempts). Refund era 64 blocks
+      // (~128s): era 256 sits behind short-era txs in the EDF queue and
+      // can wait ~10min; tip escalation 0.05->0.08->0.10 covers packing,
+      // and an expired refund is retried next heartbeat after the
+      // unresolved guard confirms the old tx dead (finalized > deathBlock).
+      const ERA_BLOCKS = 64;
       let nonce = null, headNow = null;
       try { nonce = Number((await api.query.system.account(ADDR)).nonce.toString()); headNow = (await api.rpc.chain.getHeader()).number.toNumber(); } catch {}
       if (!Number.isFinite(nonce) || !headNow) {

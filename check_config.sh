@@ -51,6 +51,7 @@ chk('tip env sdk patch', 'FLOP_TIP_PLANCK' in daily and 'FLOP_TIP_PLANCK' in mt 
 chk('tx lock refund/mt', 'withTxLock' in timeout and 'withTxLock' in mt)
 chk('refund tip escalation', 'nextTip' in timeout and 'tx-submissions.jsonl' in timeout and 'REFILL_LOCKED' in timeout)
 chk('refund safety guards', cfg.get('refundSafety',{}).get('tipCapFlop')==0.10 and 'unresolvedGuard' in timeout and 'era: ERA_BLOCKS' in timeout and 'UNLOCK HOLD' in daily and 'effective-tip.json' in daily)
+chk('refund era 64 guard fallback', cfg.get('refundSafety',{}).get('eraBlocks')==64 and 'const ERA_BLOCKS = 64;' in timeout and 'u.birthBlock + 64' in timeout and 'ERA_BLOCKS = 256' not in timeout and 'birthBlock + 256' not in timeout and 'refund era 64' in cfg.get('supp4',{}).get('eraScope',''))
 probe = open('local/miner_probe.py').read(); sdkpatch = open('apply_sdk_timeout_patch.sh').read()
 chk('supp4 probe after cap top40', 'miner_probe.py" "$STATE/candidates.json" 40' in daily and 'ORDER IS cap-screen' in daily and 'never' in daily.split('ORDER IS cap-screen')[1][:300])
 chk('supp4 probe reliability resort', 'reliable = 0 if sr >= 0.95' in probe and 'model_b * sr' not in probe)

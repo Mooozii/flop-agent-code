@@ -119,7 +119,7 @@
       0.08,
       0.1
     ],
-    "eraBlocks": 256,
+    "eraBlocks": 64,
     "unresolvedGuard": "finalized>deathBlock and chainNonce==recorded, or nonce advanced",
     "unlockHoldWhileRefundTracked": false,
     "effectiveTipFile": "state/effective-tip.json"
@@ -132,7 +132,7 @@
   "supp4": {
     "probeOrder": "cached cap screen + pre-sort, then top40 concurrent probe; gateway-empty bypass skips supply only, never cap/cooldown; probe re-sort reliability",
     "eraBlocks": 32,
-    "eraScope": "session submit era 32 via FLOP_ERA_BLOCKS + transaction-signer patch (tip+era); SPEND_ERA_PERIOD stock 64n (never 32n delegate collision, 256n EDF queue); refund era 256 unchanged",
+    "eraScope": "session submit era 32 via FLOP_ERA_BLOCKS + transaction-signer patch (tip+era); SPEND_ERA_PERIOD stock 64n (never 32n delegate collision, 256n EDF queue); refund era 64 (EDF queue; tip escalation + next-heartbeat retry on expiry)",
     "refundFeeIncludesTip": true,
     "capRecentHealth": "last5 >=3 cap>=1000",
     "promptTopics": "8-topic research pool rotated per attempt",
