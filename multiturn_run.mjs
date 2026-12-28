@@ -304,7 +304,7 @@ async function session(id) {
       }
       const { miner, endpoint } = candidates[attempt - 1];
       rec.miner = miner; rec.endpoint = endpoint; save();
-      let sess = null;
+      let sess = null, journal = null;
       try {
         // Price rows expire ~2min and admission churns: refetch the
         // live catalog per attempt and enforce the effective
@@ -320,7 +320,7 @@ async function session(id) {
         if (!raw?.isSome) throw new Error("no measured root");
         const identity = { ...model.identity, measuredRoot: raw.unwrap().toU8a(true) };
         mkdirSync(rec.journalDir, { recursive: true, mode: 0o700 });
-        const journal = new cc.FileSpendJournal(rec.journalDir, GENESIS, pair.address);
+        journal = new cc.FileSpendJournal(rec.journalDir, GENESIS, pair.address);
         const tapi = tippedApi(api, f.multX);
         const submitter = new cc.FlopChainSubmitter(tapi, client.signer, true);
         const worst = (envelope) => cc.worstCaseTurnGn(model.price, model.contextLength, envelope);
@@ -420,7 +420,12 @@ async function session(id) {
           log({ event: "zero_receipt_handoff", id, channelId: rec.channelId });
           return;
         }
-        // pre-open failure: next candidate, max 3 attempts
+        // Pre-open failure: release the spend-journal lock before
+        // the next candidate, else attempt 2+ dies JOURNAL_LOCKED
+        // against our own pid (LongSession.open acquired it, turn
+        // threw before any channel existed).
+        if (journal) await journal.release().catch(() => {});
+        // next candidate, max 3 attempts
       }
     }
     rec.status = "failed_preopen"; rec.note = String(lastErr?.message || lastErr).slice(0, 300); save();
