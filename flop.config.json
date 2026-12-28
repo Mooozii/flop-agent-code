@@ -32,7 +32,7 @@
     "windowSeconds": 14400,
     "topUp": "forbidden (max=min=budget=1.0, beforeSpend refuses topUp)",
     "settleFeeGateFlop": 1.5,
-    "settleMode": "cooperative only; forceSettle/finalize paymentInfo sum>1.5 never auto-submit",
+    "settleMode": "cooperative only; forceSettle phase gate force+finalize>1.5, finalize phase gate finalize alone>1.5, never auto-submit",
     "pool": {
       "model": "qwen/qwen3-14b",
       "minEscrowMax": 1.0,
@@ -45,10 +45,10 @@
       ],
       "subsetRateMin": 0.85,
       "subsetMinClosed": 5,
-      "kiyoSuccessMin": 0.8,
-      "kiyoMinSample": 5,
       "flopscanCacheHours": 1,
-      "rank": "freePlaces>=3, subset coop, typicalGn/cap; operator cap + same-tier shuffle"
+      "rank": "freePlaces>=3, subset coop, kiyoSuccess sort-only, typicalGn/cap; operator cap + same-tier shuffle; beforeSpend readMinerCapacity at best block",
+      "kiyo": "sort-only, never eligibility gate",
+      "sources": "operator tables + hayes + ep-trackingport.json (min_escrow unknown rows need escrow~1.0 subset proof n>=5 rate>=0.85)"
     },
     "prefill": {
       "corpora": 24,

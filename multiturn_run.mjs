@@ -47,8 +47,10 @@ const pidAlive = (pid) => { try { return pid && (process.kill(pid, 0), true); } 
 // Tip: effective landed tip wins; absent + multiplier>=70x => 0.10
 // default (newcomer without refund history must not fall back to
 // 0.03 at 100x); below 70x 0.03. tippedApi Proxy injects tip+era32
-// into every signAndSend so an SDK upgrade dropping the env patch
-// cannot silently return to tip=0/era512.
+// into signAndSend and tip-only into signAsync (LongSession.open ->
+// prepare() -> signMortal() -> tx.signAsync(); signAsync era is owned
+// by signMortal SPEND_ERA_PERIOD=64n, never override to 32 which
+// collides with LOCAL_DELEGATE_ERA_PERIOD delegate validation).
 let effectiveTip = null;
 try { const et = JSON.parse(readFileSync(`${BASE}/state/effective-tip.json`, "utf8")); if (et.tipPlanck) effectiveTip = BigInt(et.tipPlanck); } catch {}
 function tipPlanckFor(multX) {
@@ -61,6 +63,16 @@ function tippedApi(api, multX) {
   const wrapExtrinsic = (ext) => new Proxy(ext, {
     get(t, prop, recv) {
       const v = Reflect.get(t, prop, t);
+      if (prop === "signAsync" && typeof v === "function") {
+        return (...args) => {
+          // signAsync(pair[, opts]) | signAsync(addr, {signer, nonce, era, blockHash})
+          // Inject tip ONLY; preserve era/nonce/blockHash/signer exactly.
+          const optsIdx = args.findIndex((a) => a && typeof a === "object" && !a.address && !a.publicKey);
+          if (optsIdx >= 0) { if (args[optsIdx].tip === undefined) args[optsIdx] = { ...args[optsIdx], tip }; }
+          else args.push({ tip });
+          return v.apply(t, args);
+        };
+      }
       if (prop === "signAndSend" && typeof v === "function") {
         return (...args) => {
           // signAndSend(pair[, opts], cb) | signAndSend(addr, {signer}, cb)
@@ -156,7 +168,7 @@ function activeCount() {
 const poolRow = (c) => ({
   miner: c.miner, operator: c.operator, endpoint: c.endpoint, cap: c.cap, freePlaces: c.freePlaces,
   coopRate: c.coopRate, closed: c.closed, subsetRate: c.subsetRate, subsetClosed: c.subsetClosed,
-  kiyoSuccess: c.kiyoSuccess, kiyoN: c.kiyoN, typicalGn: c.typicalGn, gateReasons: c.gateReasons,
+  kiyoSuccess: c.kiyoSuccess, kiyoN: c.kiyoN, typicalGn: c.typicalGn, minEscrow: c.minEscrow, source: c.source, gateReasons: c.gateReasons,
 });
 
 // ---------- --check / --dry-run ----------
@@ -269,7 +281,10 @@ async function session(id) {
     if (!entry) throw new Error("model not in catalog");
     const maxModelLen = entry.contextLength || entry.max_model_len || 40960;
     const { pool } = await buildPool({ log, exclude: new Set() });
-    const candidates = rec.miner ? [{ miner: rec.miner, endpoint: rec.endpoint }, ...pool.filter((c) => c.miner !== rec.miner)] : pool;
+    const recEntry = rec.miner ? pool.find((c) => c.miner === rec.miner) : null;
+    const candidates = rec.miner
+      ? [recEntry || { miner: rec.miner, endpoint: rec.endpoint }, ...pool.filter((c) => c.miner !== rec.miner)]
+      : pool;
     if (!candidates.length) { rec.status = "failed_preopen"; rec.note = "dynamic pool empty"; save(); return; }
     const corpus = nextCorpus();
     rec.corpus = corpus.title; save();
@@ -306,10 +321,19 @@ async function session(id) {
           indexerUrl: "https://mailbox.testnet.flop.network", walletEvidence: true,
           beforeSpend: async (kind) => {
             if (kind === "topUp") throw new Error("topUp forbidden: escrow 1.0 hard cap");
-            // last-second free-slot check at best block: full => throw
-            // before signing, zero burn, caller tries next candidate
+            // Last-second real capacity at best block via SDK
+            // readMinerCapacity (not stale static freePlaces): full =>
+            // throw before signing, zero burn, caller tries next.
             const c = candidates[attempt - 1];
-            if (c.freePlaces !== null && c.freePlaces !== undefined && c.freePlaces <= 0) throw new Error("miner full at beforeSpend (freePlaces=0)");
+            try {
+              const best = await api.rpc.chain.getHeader();
+              const capacity = await cc.readMinerCapacity(api, miner, best.hash);
+              log({ event: "before_spend_capacity", id, miner, block: best.number.toNumber(), fits: capacity?.fits ?? null, reason: capacity?.reason ?? null, cap: capacity?.cap?.toString() ?? null, reserved: capacity?.reserved?.toString() ?? null, free: capacity?.free?.toString() ?? null, staticFreePlaces: c.freePlaces ?? null });
+              if (capacity && !capacity.fits) throw new Error(`miner capacity full at beforeSpend (${capacity.reason || "no fit"})`);
+            } catch (e) {
+              if (/capacity full/.test(String(e.message || e))) throw e;
+              log({ event: "before_spend_capacity_unavailable", id, miner, error: String(e.message || e).slice(0, 200) });
+            }
             if (!(await probeReady(c, 5000))) throw new Error("miner not ready at beforeSpend");
           },
         });
@@ -441,11 +465,16 @@ function journalClaim(rec) {
   } catch (e) { log({ event: "journal_read_error", id: rec.id, message: String(e.message || e).slice(0, 200) }); }
   return null;
 }
-async function flopscanChannel(channelId) {
+// Verified 2026-12-28: single-channel flopscan path is 404; minerPaid (planck
+// string) comes from /api/compute-channels?agent=<addr>&limit=50,
+// matched by channelId. Channel-id query params are ignored there.
+async function flopscanChannel(channelId, addr) {
   try {
-    const r = await fetch(`https://testnet.flopscan.io/api/channels/${channelId}`, { signal: AbortSignal.timeout(15000), headers: { "user-agent": FLOPSCAN_UA } });
+    const r = await fetch(`https://testnet.flopscan.io/api/compute-channels?agent=${addr}&limit=50`, { signal: AbortSignal.timeout(15000), headers: { "user-agent": FLOPSCAN_UA } });
+    if (!r.ok) return null;
     const d = await r.json();
-    if (d && !d.error) return d;
+    const rows = Array.isArray(d) ? d : d.data;
+    return (rows || []).find((row) => row.channelId === channelId) || null;
   } catch {}
   return null;
 }
@@ -483,10 +512,32 @@ async function settleOutcome(rec, ok, detail, paidFlop = null, api = null, addr 
 // paymentInfo hard gate: estimate forceSettle + finalize at live
 // multiplier; sum >1.5 FLOP => refuse auto-submit (100x measured
 // 8.447). Estimation failure also refuses (fail-closed).
-async function settleFeeGate(api, pair, jc, channelId) {
+// cc.settlementArgs verified exported in installed SDK 0.19.0;
+// fallback builds the same arg list from jc.claim directly so a
+// future SDK export change cannot falsely block low-multiplier settle.
+function buildSettlementArgs(claim) {
+  if (typeof cc.settlementArgs === "function") return cc.settlementArgs(claim);
+  const ref = claim.transcriptRef;
+  return [claim.channelId, claim.finalRoot, claim.aggregateGn, claim.claimedMeasuredRoot,
+    claim.agentReceiptSig,
+    ref === null || ref === undefined ? null : { commitment: ref.commitment, provider_id: ref.providerId, retention: ref.retention },
+    (claim.verifiedTurns || []).map((t) => ({
+      leaf_version: t.leafVersion, turn_index: t.turnIndex, h_in: t.hIn, h_out: t.hOut,
+      g_n: t.gN, decode_policy_hash: t.decodePolicyHash ?? new Uint8Array(32),
+      h_ids: t.hIds, toploc_commitment_hash: t.toplocCommitmentHash,
+      miner_recv_ms: t.minerRecvMs, miner_done_ms: t.minerDoneMs, latency_ms: t.latencyMs,
+      enclave_sig: t.enclaveSig, merkle_path: t.merklePath,
+    }))];
+}
+async function settleFeeGate(api, pair, jc, channelId, phase = "forceSettle") {
   try {
-    const forceArgs = cc.settlementArgs ? cc.settlementArgs(jc.claim) : null;
-    if (!forceArgs) return { ok: false, reason: "settlementArgs unavailable" };
+    // Finalize phase: forceSettle already paid; gate on finalize alone.
+    if (phase === "finalize") {
+      const zi = await api.tx.computeChannel.finalize(channelId).paymentInfo(pair);
+      const finalizeFee = Number(BigInt(zi.partialFee.toString())) / 1e18;
+      return { ok: finalizeFee <= SETTLE_FEE_GATE, finalizeFee, sum: finalizeFee };
+    }
+    const forceArgs = buildSettlementArgs(jc.claim);
     const [fi, zi] = await Promise.all([
       api.tx.computeChannel.forceSettle(...forceArgs).paymentInfo(pair),
       api.tx.computeChannel.finalize(channelId).paymentInfo(pair),
@@ -517,7 +568,7 @@ async function watch() {
       log({ event: "watch", id: rec.id, channelId: rec.channelId, status: rec.status, chainState: stateType, head: f.head, endBlock: rec.endBlock, turnsDone: rec.turnsDone });
       if (stateType === "gone" || /closed/i.test(stateType)) {
         if (rec.finalizeMinerPaid) { await settleOutcome(rec, true, `minerPaid=${rec.finalizeMinerPaid}`, Number(rec.finalizeMinerPaid), api, pair.address); continue; }
-        const fs = await flopscanChannel(rec.channelId);
+        const fs = await flopscanChannel(rec.channelId, pair.address);
         const s = JSON.stringify(fs || {});
         if (fs && /paid|settled/i.test(s) && !/refund|timedout/i.test(s)) {
           let paid = Number(fs.minerPaid ?? fs.miner_paid);
@@ -548,7 +599,7 @@ async function watch() {
       }
       if (rec.status === "force_settled") {
         if (rec.challengeEnd && f.head > Number(rec.challengeEnd) && (!rec.lastFinalizeAt || Date.now() - Date.parse(rec.lastFinalizeAt) > 600e3)) {
-          const gate = await settleFeeGate(api, pair, jc, rec.channelId);
+          const gate = await settleFeeGate(api, pair, jc, rec.channelId, "finalize");
           log({ event: "settle_fee_gate", id: rec.id, phase: "finalize", ...gate });
           if (!gate.ok) { alert(`multiturn ${rec.id} finalize fee gate: force+finalize est ${gate.sum?.toFixed(4) ?? gate.reason} > ${SETTLE_FEE_GATE} FLOP; NOT auto-submitting, journal claim kept for low-multiplier window`); continue; }
           rec.lastFinalizeAt = new Date().toISOString();
@@ -565,7 +616,7 @@ async function watch() {
         const closeAge = rec.closeAttemptedAt ? Date.now() - Date.parse(rec.closeAttemptedAt) : (rec.turnsEndedAt ? Date.now() - Date.parse(rec.turnsEndedAt) : 0);
         const blocksLeft = rec.endBlock ? rec.endBlock - f.head : Infinity;
         if (closeAge > 20 * 60e3 || blocksLeft < 600) {
-          const gate = await settleFeeGate(api, pair, jc, rec.channelId);
+          const gate = await settleFeeGate(api, pair, jc, rec.channelId, "forceSettle");
           log({ event: "settle_fee_gate", id: rec.id, phase: "forceSettle", ...gate });
           if (!gate.ok) {
             alert(`multiturn ${rec.id} forceSettle fee gate: force+finalize est ${gate.sum?.toFixed(4) ?? gate.reason} > ${SETTLE_FEE_GATE} FLOP; NOT auto-submitting, journal claim kept, cooperative settle only`);

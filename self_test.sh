@@ -272,11 +272,14 @@ def discover_recent(opened_block, fin_head, recent=1800):
     return opened_block is not None and opened_block >= fin_head - recent
 
 def settle_gate(force_fee, finalize_fee): return force_fee + finalize_fee <= 1.5
-def pool_gate(coop, closed, subset, subset_n, kiyo, kiyo_n):
+def pool_gate(coop, closed, subset, subset_n, kiyo, kiyo_n, min_escrow=1.0):
+    # kiyo sort-only: never eligibility
     if closed < 5 or coop < 0.80: return False
     if subset_n >= 5 and subset < 0.85: return False
-    if kiyo is not None and kiyo_n >= 5 and kiyo < 0.80: return False
+    if min_escrow is None and not (subset_n >= 5 and subset >= 0.85): return False
     return True
+def settle_gate_phase(phase, force_fee, finalize_fee):
+    return (finalize_fee if phase == 'finalize' else force_fee + finalize_fee) <= 1.5
 cases = [
     ('bal5 @70x single opens (newcomer grant)', single_open(5, 70), True),
     ('bal3.3 @70x single holds', single_open(3.3, 70), False),
@@ -296,7 +299,11 @@ cases = [
     ('bal100 @101x multi holds gate', multi_open(100, 101), False),
     ('batchB settle gate 8.447 refuses', settle_gate(1.022746, 7.424413), False),
     ('batchB settle gate low mult allows', settle_gate(0.2, 1.0), True),
-    ('batchB pool kiyo 0.62 refuses', pool_gate(1.0, 11, 1.0, 6, 0.62, 166), False),
+    ('batchB pool kiyo 0.62 sort-only passes', pool_gate(1.0, 11, 1.0, 6, 0.62, 166), True),
+    ('batchB pool unknown escrow no subset proof refuses', pool_gate(1.0, 11, 1.0, 2, 0.9, 10, min_escrow=None), False),
+    ('batchB pool unknown escrow subset proof passes', pool_gate(1.0, 11, 0.9, 6, 0.3, 10, min_escrow=None), True),
+    ('batchB finalize gate alone low allows despite force paid', settle_gate_phase('finalize', 1.02, 1.4), True),
+    ('batchB finalize gate alone high refuses', settle_gate_phase('finalize', 0, 7.42), False),
     ('batchB pool all gates pass', pool_gate(0.94, 18, 1.0, 14, 0.85, 50), True),
     ('batchB pool subset 0.8 refuses', pool_gate(0.9, 20, 0.8, 10, 0.9, 50), False),
     # Top-fee unlock simulations (design rule)

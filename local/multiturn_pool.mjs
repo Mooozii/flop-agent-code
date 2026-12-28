@@ -5,11 +5,13 @@
 // >=3 at >=4000 + existing cap_ok screen). Reliability from flopscan
 // per-miner last-30 original cooperative stats (cache 1h, custom UA):
 // overall coop rate >=0.80; escrow [0.9,1.2] subset coop >=0.85 when
-// >=5 closed subset samples; kiyo success >=0.80 when sample>=5
-// (stale/absent kiyo does not gate, mirroring overlay rules);
+// >=5 closed subset samples. Kiyo is sort-only (unofficial index
+// changes order, never eligibility); qualification gates are flopscan
+// coop + subset + cap + info-proof + non-rejecting only.
 // rejecting fleets excluded (same-price dropped: miner last3>=2 or
 // fleet last10>=6, same rule as daily_run price_ok).
-// Ranking: freePlaces>=3 first, subset coop, typicalGn/cap; operator
+// Ranking: freePlaces>=3 first, subset coop, kiyoSuccess (sort-only),
+// typicalGn/cap; operator
 // diversification cap in top list + same-tier shuffle. Read-only:
 // no keystore, no signing, no txs. Endpoints are data, never trusted
 // for payment without info-proof genesis+account verification.
@@ -114,6 +116,12 @@ function entries() {
   const mf = readJson(join(STATE, "ep-mintfleet.json"), {});
   for (const m of mf.data || mf.miners || [])
     push({ miner: m.miner, endpoint: m.endpoint, model: m.model, minEscrow: num(m.min_escrow_flop ?? m.minEscrowFlop), waiting: m.waiting ?? 0, inProgress: m.in_progress ?? m.inProgress ?? 0, freePlaces: num(m.freeSlots ?? m.capacity_free_slots), readyFlag: m.ready === true, source: "mintfleet" });
+  // trackingport: no min_escrow field; rows merge into known miners and
+  // trackingport-only miners carry minEscrow=null (unknown), gated later
+  // on escrow~1.0 subset proof. Expands non-latent operator coverage.
+  for (const m of readJson(join(STATE, "ep-trackingport.json"), {}).miners || [])
+    if ((m.models || []).includes(MODEL))
+      push({ miner: m.address, endpoint: m.endpoint, model: MODEL, minEscrow: null, waiting: m.waiting ?? 0, inProgress: m.open ?? 0, freePlaces: null, settled24h: m.settled24h ?? null, source: "trackingport" });
   for (const m of readJson(join(STATE, "ep-hayes.json"), {}).miners || [])
     push({ miner: m.miner, endpoint: m.endpoint, model: m.model, minEscrow: num(m.minEscrowFlop), waiting: 0, inProgress: 0, freePlaces: null, accountId: m.account_id, source: "hayes" });
   return out;
@@ -240,12 +248,14 @@ export async function buildPool({ log = () => {}, exclude = new Set(), probe = t
   const byMiner = new Map();
   for (const e of pool) {
     const cur = byMiner.get(e.miner);
-    if (!cur || (e.minEscrow ?? 999) < (cur.minEscrow ?? 999)) byMiner.set(e.miner, { ...cur, ...e, freePlaces: e.freePlaces ?? cur?.freePlaces ?? null });
+    if (!cur || (e.minEscrow ?? 999) < (cur.minEscrow ?? 999)) byMiner.set(e.miner, { ...cur, ...e, minEscrow: e.minEscrow ?? cur?.minEscrow ?? null, freePlaces: e.freePlaces ?? cur?.freePlaces ?? null, settled24h: e.settled24h ?? cur?.settled24h ?? null });
+    else byMiner.set(e.miner, { ...cur, freePlaces: cur.freePlaces ?? e.freePlaces ?? null, settled24h: cur.settled24h ?? e.settled24h ?? null });
   }
   pool = [...byMiner.values()].filter((c) => !exclude.has(c.miner));
   funnel.deduped = pool.length;
-  pool = pool.filter((c) => c.minEscrow !== null && c.minEscrow <= 1.0);
-  funnel.minEscrowLe1 = pool.length;
+  pool = pool.filter((c) => c.minEscrow === null || c.minEscrow <= 1.0);
+  funnel.minEscrowLe1OrUnknown = pool.length;
+  funnel.minEscrowUnknown = pool.filter((c) => c.minEscrow === null).length;
   pool = pool.filter((c) => !/sslip\.io/.test(c.endpoint));
   funnel.nonSslip = pool.length;
 
@@ -289,7 +299,8 @@ export async function buildPool({ log = () => {}, exclude = new Set(), probe = t
     if (c.coopRate === null || c.closed < 5) reasons.push(`coop sample closed=${c.closed}<5`);
     else if (c.coopRate < 0.80) reasons.push(`coop ${(c.coopRate).toFixed(3)}<0.80`);
     if (c.subsetClosed >= 5 && (c.subsetRate ?? 0) < 0.85) reasons.push(`subset coop ${(c.subsetRate ?? 0).toFixed(3)}<0.85 (n=${c.subsetClosed})`);
-    if (c.kiyoSuccess !== null && (c.kiyoN ?? 0) >= 5 && c.kiyoSuccess < 0.80) reasons.push(`kiyo ${c.kiyoSuccess.toFixed(3)}<0.80 (n=${c.kiyoN})`);
+    // kiyo sort-only: never a gate reason.
+    if (c.minEscrow === null && !(c.subsetClosed >= 5 && (c.subsetRate ?? 0) >= 0.85)) reasons.push(`min_escrow unknown, no escrow~1.0 subset proof (n=${c.subsetClosed})`);
     (reasons.length ? nearMiss : gated).push({ ...c, gateReasons: reasons });
   }
   funnel.gated = gated.length;
@@ -297,6 +308,7 @@ export async function buildPool({ log = () => {}, exclude = new Set(), probe = t
   const rank = (a, b) =>
     ((b.freePlaces ?? 0) >= 3) - ((a.freePlaces ?? 0) >= 3) ||
     (b.subsetRate ?? b.coopRate ?? 0) - (a.subsetRate ?? a.coopRate ?? 0) ||
+    (b.kiyoSuccess ?? 0.5) - (a.kiyoSuccess ?? 0.5) ||
     (b.typicalGn ?? 0) - (a.typicalGn ?? 0) ||
     (b.cap ?? 0) - (a.cap ?? 0);
   gated.sort(rank); nearMiss.sort(rank);
