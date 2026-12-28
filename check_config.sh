@@ -122,7 +122,7 @@ chk('audit7 chunked guard', 'if (i < 0 || !Number.isFinite(n) || n <= 0) break;'
 chk('audit7 code repo local files present', __import__('os').path.exists('local/ip_cooldown.py') and __import__('os').path.exists('local/channel_discover.mjs') and __import__('os').path.exists('local/settled_reconcile.mjs'))
 import os as _os
 _hook = _os.path.expanduser('~/hooks/scripts/flop-heartbeat-shadow.sh')
-chk('audit7 hook sdk wildcard', (not _os.path.exists(_hook)) or 'sdk timeout.*patch (already present|applied)' in open(_hook).read())
+chk('audit7 hook sdk wildcard', (not _os.path.exists(_hook)) or 'sdk timeout.*patch (already present|applied)' in open(_hook).read() or r'sdk timeout\+fee(\+tip)?(\+era)? patch (already present|applied)' in open(_hook).read())
 _prompt = open('scheme-prompt-v30-github.md').read() if _os.path.exists('scheme-prompt-v30-github.md') else ''
 chk('audit7 prompt 3 sentences', (not _prompt) or ('共享隧道域名不做车队合并' in _prompt and '不被外层 outcome unknown 截胡' in _prompt and '一次性破例' not in _prompt and ('SAI'+' approved') not in _prompt and '迟到落地的 channel 若已 settled 则补记循环锁' in _prompt))
 
@@ -150,7 +150,7 @@ chk('leakfix4 discover result ids line', 'discover_result newly_tracked_ids=' in
 chk('leakfix prompt sentences', (not _prompt) or ('timeout 强杀' in _prompt and '重复/延迟的 success' in _prompt and '迟到失败烧费' in _prompt and 'flopscan 索引主查' in _prompt and 'RPC 扫 600 块兜底' in _prompt))
 
 chk('batchB settle fee gate 1.5', cfg['multiTurn']['settleFeeGateFlop']==1.5 and 'SETTLE_FEE_GATE = 1.5' in mt and 'paymentInfo' in mt and 'NOT auto-submitting' in mt)
-chk('batchB no topUp', 'topUp forbidden' in mt and 'budgetPlanck: ESCROW' in mt)
+chk('batchB no topUp', 'topUp forbidden' in open('local/multiturn_helpers.mjs').read() and 'budgetPlanck: ESCROW' in mt)
 chk('batchB ramp voucher', 'voucherStreak' in mt and cfg['multiTurn']['rampVoucherIncreaseRequired']==2)
 chk('batchB pool gates', all(x in pool for x in ['coopRate < 0.80','subsetRate','0.85','cap4k5','probeReady','FLOPSCAN_UA','operatorOf','min_escrow unknown']))
 chk('batchB beforeSpend real capacity', 'readMinerCapacity' in mt and 'before_spend_capacity' in mt and 'recEntry' in mt)
@@ -159,11 +159,32 @@ chk('batchB catalog admission gate', 'catalogAdmitted' in pool and 'not admitted
 chk('batchB tippedApi bound fn keeps rpc props', 'Object.keys(v)' in mt and 'rpc.chain.getFinalizedHead' in mt)
 chk('batchB signAsync tip only', 'signAsync' in mt and 'Inject tip ONLY' in mt and 'SPEND_ERA_PERIOD=64n' in mt)
 chk('batchB settle gate phases + flopscan endpoint', 'buildSettlementArgs' in mt and 'phase === "finalize"' in mt and 'compute-channels?agent=' in mt and '/api/channels/' not in mt)
-chk('batchB zero receipt + maxDuration exclusion', 'zero_receipt_handoff' in mt and 'maxDuration > 3600' in timeout)
+chk('batchB zero receipt + maxDuration exclusion', 'zero_receipt_handoff' in mt and 'timeoutExcluded(maxDuration, zeroReceiptIds.has(channelId))' in timeout and 'maxDuration > 3600' not in timeout)
 chk('batchB prefill', 'multiturn_corpora.json' in mt and 'max_tokens: maxTokens' in mt and '/no_think' in mt and 'allowanceWait' in mt and 'minerFetch' in mt and 'outcome_without_history' in mt)
-chk('batchB escrow window floor cap', 'escrowWindowPlan' in mt and 'ESCROW / (rate * tariff)' in mt and 'windowSeconds: escrowPlan.windowSeconds' in mt and 'windowSeconds: 14400' not in mt and cfg['multiTurn']['windowSeconds']==3600 and 'bare-open floor' in cfg['multiTurn'].get('escrowWindow',''))
+chk('batchB escrow window floor cap', 'escrowWindowPlan' in mt and 'ESCROW / (rate * tariff)' in mt and 'windowSeconds: escrowPlan.windowSeconds' in mt and 'windowSeconds: 14400' not in mt and cfg['multiTurn']['windowSeconds']==3600 and 'bare-open floor' in cfg['multiTurn'].get('escrowWindow','') and 'maxEscrowRate' in mt and 'maxEscrowRate' in pool and 'pool prefilter' in cfg['multiTurn'].get('escrowWindow',''))
 chk('batchB dry-run no enabled launch', 'dry_run_no_launch' in mt and 'if (!dry && !existsSync' in mt)
 chk('batchB settled reconcile UA', 'user-agent' in recon0)
+chk('mt launch single-instance lock', 'check.lock' in cfg['multiTurn'].get('launchLock','') and 'acquireCheckLock' in mt and "flag: \"wx\"" in mt and 'another multiturn --check holds launch lock' in mt and 'releaseCheckLock' in mt)
+chk('mt launch slot recheck before spawn', 'slots full at launch recheck' in mt and 'activeCount(), lim2 = slotLimit' in mt)
+chk('mt session duplicate abort preopen', 'session_abort_duplicate' in mt and 'earlier-started' in mt)
+chk('mt stale running cleaned + atomic channels', 'cleanStaleRunning' in mt and 'stale_running_cleaned' in mt and 'renameSync(tmp, p)' in mt)
+
+# 0-turn / bare-open / minerFetch fixes (2026-12-28)
+helpers = open('local/multiturn_helpers.mjs').read()
+htest = open('local/multiturn_helpers_test.mjs').read()
+httptest = open('local/multiturn_minerfetch_http_test.mjs').read()
+selftest = open('self_test.sh').read()
+chk('mt minerFetch unsigned 401 passthrough', 'isSignedRequest' in helpers and 'x-flop-challenge' in helpers and 'unsigned 401 passthrough untouched' in htest and 'makeMinerFetch' in mt)
+chk('mt minerFetch http fake miner integration', 'createServer' in httptest and 'node:http' in httptest and 'signSessionRequest' in httptest and 'http unsigned 401 passthrough' in httptest and 'http signed 401 resign retry succeeds' in httptest and 'multiturn_minerfetch_http_test.mjs' in selftest)
+chk('mt minerFetch signed resign route caps abort', 'sign(captured.key, captured.channelId, method, pathname, body, challenge)' in helpers and 'signSessionRequest: cc.signSessionRequest' in mt and 'routeRetryCapMs' in helpers and '45_000' in helpers and '120_000' in helpers and '20_000' in helpers and 'signal?.aborted' in helpers and 'createLongSessionRuntime({ api: tapi, endpoint, miner, turnTimeoutSeconds: 600, fetchImpl })' in mt and 'captured.channelId = channelId; captured.key = key' in mt)
+chk('mt bare open no indexer/offer enclaveKey', 'indexerUrl:' not in mt and 'rt.offers = async () => []' in mt and 'rt.requestOffer = async () => []' in mt and 'enclaveKey: hexToU8a(enclaveKey)' in mt and 'probeInfo' in pool and 'normalizeEnclaveKeyHex(j.enclave_key)' in pool and 'enclave_key missing/invalid' in mt)
+chk('mt walletEvidence removed tip conflict', 'walletEvidence: true' not in mt and 'tip!==0' in cfg['multiTurn'].get('walletEvidence','') and 'atoms(tx.tip)' in mt)
+chk('mt beforeSpend opens>0 hard reject', 'createOpenGuard' in mt and 'opens > 0' in helpers and 'openGuard.assertSpend(kind)' in mt and 'openGuard.markOpen()' in mt)
+chk('mt journal capture zero receipt handoff', 'journal.putChannel = async' in mt and 'captureChannelRecord(rec, record)' in mt and 'rec.turnsDone < 2' in mt and 'appendOpenChannel(rec.channelId)' in mt and 'never mark failed_preopen' in mt)
+chk('mt frozen break + watch reconcile raw fallback', 'isFrozenOrUnconfirmed(e)' in mt and 'session_frozen_break' in mt and 'reconcileSpendJournal' in mt and 'createJournalChainReader(api)' in mt and 'expiredUnresolvedSpends' in mt and 'rawTxOutcome' in mt and 'State already discarded' in mt)
+chk('mt allowance guard + budget break', 'allowanceGuard(api, rec, totalGn, worst(envelope))' in mt and 'allowance_guard_break' in mt and 'isBudgetOrAllowance(e) && rec.turnsDone >= 1' in mt and 'endBlock - 100' in helpers)
+chk('mt timeout maxDuration>=1800 zeroReceipt exemption', 'Number(maxDuration) >= 1800 && !zeroReceipt' in helpers and 'timeoutExcluded(1800, false)' in htest and 'zeroReceipt exemption' in htest)
+chk('mt helpers tests wired in self_test', 'multiturn_helpers_test.mjs' in selftest and 'multiturn_minerfetch_http_test.mjs' in selftest)
 
 bad = [n for n, ok in checks if not ok]
 for n, ok in checks: print(('PASS ' if ok else 'FAIL ') + n)

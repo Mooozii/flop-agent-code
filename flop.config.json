@@ -138,7 +138,7 @@
   },
   "multiTurn": {
     "escrowFlop": 1.0,
-    "escrowWindow": "dynamic per miner: windowBlocks<=ESCROW/(reservedRate*unconsentedReservationTariff) so bare-open floor rate*window*tariff<=1.0 FLOP (1e18 planck); desired 3600s min 1800s, rate too high skipped pre-open zero burn; minOfferWindowSeconds 1200",
+    "escrowWindow": "dynamic per miner: windowBlocks<=ESCROW/(reservedRate*unconsentedReservationTariff) so bare-open floor rate*window*tariff<=1.0 FLOP (1e18 planck); desired 3600s min 1800s, rate too high skipped pre-open zero burn; minOfferWindowSeconds 1200; pool prefilter maxEscrowRate=ESCROW/(minWindowBlocks*tariff) skips cap above bound pre-open (nearMiss), no repeated session failures",
     "feeGateX": 100,
     "maxFeeMultiplierRaw": "100n*10n**18n",
     "maxTokens": 256,
@@ -178,7 +178,15 @@
     "topUp": "forbidden (max=min=budget=1.0, beforeSpend refuses topUp)",
     "turns": 13,
     "warmupMaxTokens": 64,
-    "windowSeconds": 3600
+    "windowSeconds": 3600,
+    "launchLock": "state/multiturn/check.lock exclusive (wx) held by non-dry --check for whole decide+launch; second --check (heartbeat vs hook) launches nothing; stale holder pid dead stolen once; slots rechecked immediately before spawn; --session aborts pre-open if earlier-started session fills parallel slot; stale running (dead pid, no channel, >120s) cleaned to failed_preopen; channels.json atomic tmp+rename",
+    "bareOpen": "no indexerUrl; wrapped createLongSessionRuntime offers/requestOffer disabled; enclaveKey pinned from info-proof (32-byte hex validated in pool probeInfo, re-probed per attempt and at beforeSpend, missing/rotated skipped pre-open zero spend); bare openChannel only, no shared-mailbox offer / OfferNonceUsed",
+    "minerFetch": "unsigned request (no x-flop-challenge) 401 handshake passes through untouched; signed 401/503/429 retry only by signSessionRequest(key, channelId, method, pathname, body, freshChallenge) with {channelId,key} captured by wrapped rt.connect before delegating; abort-aware; retry windows open/close<=45s ack/checkpoint<=120s other<=20s",
+    "walletEvidence": "removed: SDK 0.19 wallet-reconciliation rejects tip!==0 spends, conflicts with tippedApi tip at >=70x, nonessential; journal txOutcome + watch reconcile resolve spends",
+    "openGuard": "beforeSpend: topUp refused, opens>0 hard reject (one session never opens a second channel)",
+    "zeroReceipt": "journal.putChannel/commitTurn capture channelId+endBlock into channels.json at opening/open; error with channelId and turns<2 => zero_receipt_handoff + open-channels.txt (deduped) + exit, no next candidate, never failed_preopen; timeout structural exclusion maxDuration>=1800 with zeroReceipt exemption",
+    "journalReconcile": "SpendingFrozenError/TransactionUnconfirmedError breaks attempt loop; --watch scans all journals, finalizedHead>eraBirth+eraPeriod unresolved spend => reconcileSpendJournal via createJournalChainReader (no walletEvidence), State already discarded => raw getBlockHash/getBlock era scan fallback",
+    "allowanceGuard": "before turn>=1: authoredOpenedAt+ceilDiv(totalGn+worstGn, allowRate=min(snapshotCap,currentCap))<=endBlock-100 else break to allowanceWait+timedClose; CHANNEL_BUDGET_EXCEEDED/CALIBRATED_ALLOWANCE_TOO_SMALL with turnsDone>=1 same break, completed turns kept"
   },
   "note": "Single source for numeric rules. Scripts do NOT read this yet (conservative); check_config.sh lints script constants against it. Change here + scripts together, then run check_config.sh and self_test.sh.",
   "outcomeUnknown": {
@@ -227,7 +235,7 @@
   "reserveBufferFlop": 0.02,
   "review1": {
     "date": "2026-12-25",
-    "deferred": "P1-6.3 turn>=2 cooperative close, P1-6.4 0-receipt recycle + maxDuration>3600 exclusion, P2-1 cap_history sources, P2-2 claim_direct chunked, P2-4 fee-guard env cap",
+    "deferred": "P1-6.3 turn>=2 cooperative close, P1-6.4 0-receipt recycle + maxDuration>=1800 exclusion, P2-1 cap_history sources, P2-2 claim_direct chunked, P2-4 fee-guard env cap",
     "escrowFallback": "only when no escrow<=1.0 candidate survives; escrow up to min(2.02, balance-fee-tip-0.25-0.02), cheapest first, projected>=0.25; FIX6 escrow>1.0+remaining<1.50 ultra-reliable gate",
     "escrowFallbackCapFlop": 2.02,
     "grantDetection": "max(BAL_AFTER-BAL_BEFORE, BAL_AFTER-PREV_BAL) >= 4.0 (P0-3)",
@@ -263,7 +271,7 @@
     "capacityClassification": "capacity-full: 1h miner cooldown, not consecutive-failure count; counts in burn breaker + 24h failed-burn cap",
     "eraBlocks": 32,
     "eraScope": "session submit era 32 via FLOP_ERA_BLOCKS + transaction-signer patch (tip+era); SPEND_ERA_PERIOD stock 64n (never 32n delegate collision, 256n EDF queue); refund era 64 (EDF queue; tip escalation + next-heartbeat retry on expiry)",
-    "phase2Notes": "Batch B landed 2026-12-28 code+dry-run only (enabled absent): 100x gate, escrow1.0 no topUp, settle fee gate 1.5, dynamic pool, 12-turn prefill, 0-receipt handoff, maxDuration>3600 timeout exclusion",
+    "phase2Notes": "Batch B landed 2026-12-28 code+dry-run only (enabled absent): 100x gate, escrow1.0 no topUp, settle fee gate 1.5, dynamic pool, 12-turn prefill, 0-receipt handoff, maxDuration>=1800 timeout exclusion",
     "probeOrder": "cached cap screen + pre-sort, then top40 concurrent probe; gateway-empty bypass skips supply only, never cap/cooldown; probe re-sort reliability",
     "promptTopics": "8-topic research pool rotated per attempt",
     "refundFeeIncludesTip": true,

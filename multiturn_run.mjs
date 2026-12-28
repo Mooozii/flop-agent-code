@@ -10,18 +10,40 @@
 // analysis, Turns2-12 follow-ups, /no_think, max_tokens 256, sliding
 // context (corpus first turn + latest pair) within max_model_len-1500.
 // Multi-turn channels never enter state/open-channels.txt except
-// 0-receipt expired handoff; channel_timeout excludes maxDuration
-// >3600 structurally. Finalized head/state only for expiry decisions.
+// 0-receipt handoff; channel_timeout excludes maxDuration >=1800
+// structurally (zero-receipt handoff exempt). Bare openChannel only:
+// no indexerUrl, offers/requestOffer disabled on the wrapped runtime,
+// enclaveKey pinned from info-proof — no shared-mailbox offer, no
+// OfferNonceUsed. minerFetch: unsigned 401 (handshake) passes through
+// untouched; signed 401/503/429 re-sign via signSessionRequest with a
+// fresh challenge, route-capped retry windows (open/close 45s,
+// ack/checkpoint 120s, other 20s), abort-aware. journal.putChannel
+// capture lands channelId/endBlock in channels.json at opening/open;
+// channelId with turns<2 on error => zero_receipt_handoff, exit, no
+// retry, never failed_preopen. SpendingFrozen/Unconfirmed breaks the
+// attempt loop; --watch reconciles era-expired unresolved spends
+// (raw block scan fallback on State already discarded). Turn>=1
+// allowance guard keeps completed turns. Finalized head/state only
+// for expiry decisions.
 // Modes: --check | --dry-run (no enabled needed, never launches) |
 // --session <id> | --watch. Single identity, Testnet only.
-import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync, openSync, readdirSync } from "node:fs";
+// Launch single-instance: non-dry --check holds state/multiturn/
+// check.lock for decide+launch and rechecks slots before spawning;
+// --session aborts pre-open if an earlier session already fills the
+// parallel slot. Heartbeat and hook --check can never both launch.
+import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync, openSync, readdirSync, unlinkSync, renameSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { Keyring } from "./local/node_modules/@polkadot/keyring/index.js";
 import { cryptoWaitReady } from "./local/node_modules/@polkadot/util-crypto/index.js";
 import * as sdk from "./local/node_modules/@flop-labs/sdk/dist/index.js";
 import { withTxLock } from "./local/tx_lock.mjs";
 import { connectSdkClient } from "./local/rpc_failover.mjs";
-import { buildPool, probeReady, FLOPSCAN_UA } from "./local/multiturn_pool.mjs";
+import { buildPool, probeInfo, FLOPSCAN_UA } from "./local/multiturn_pool.mjs";
+import {
+  makeMinerFetch, hexToU8a, normalizeEnclaveKeyHex, createOpenGuard,
+  captureChannelRecord, isFrozenOrUnconfirmed, isBudgetOrAllowance,
+  allowanceGuardDecision, expiredUnresolvedSpends, rawTxOutcomeDecision,
+} from "./local/multiturn_helpers.mjs";
 
 const cc = sdk.computeChannel;
 const BASE = "/home/hatch/workspace/flop-testnet";
@@ -37,13 +59,76 @@ mkdirSync(`${MT}/logs`, { recursive: true, mode: 0o700 });
 const log = (o) => console.log(JSON.stringify({ t: new Date().toISOString(), ...o }, (_, v) => typeof v === "bigint" ? v.toString() : v));
 const alert = (msg) => { appendFileSync(`${MT}/ALERT.txt`, `${new Date().toISOString()} ${msg}\n`); log({ event: "ALERT", msg }); };
 const readJson = (p, dflt) => { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return dflt; } };
-const writeJson = (p, v) => writeFileSync(p, JSON.stringify(v, (_, x) => typeof x === "bigint" ? x.toString() : x, 2), { mode: 0o600 });
+// Atomic replace: concurrent readers (heartbeat/hook --check, --watch,
+// --session) must never see a torn channels.json and read active=0.
+const writeJson = (p, v) => {
+  const tmp = `${p}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(v, (_, x) => typeof x === "bigint" ? x.toString() : x, 2), { mode: 0o600 });
+  renameSync(tmp, p);
+};
 const channels = () => readJson(`${MT}/channels.json`, []);
 const saveChannels = (c) => writeJson(`${MT}/channels.json`, c);
 const ramp = () => readJson(`${MT}/ramp.json`, { streak: 0, voucherStreak: 0, paused: false, pauseReason: null });
 const saveRamp = (r) => writeJson(`${MT}/ramp.json`, { ...r, updatedAt: new Date().toISOString() });
 const ACTIVE = ["running", "awaiting_settle", "force_settled", "closed_unconfirmed"];
-const pidAlive = (pid) => { try { return pid && (process.kill(pid, 0), true); } catch { return false; } };
+const pidAlive = (pid) => {
+  if (!pid) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (e) { return e.code === "EPERM"; } // exists, not ours to signal
+};
+
+// Single-instance launch lock (2026-12-28 race): heartbeat daily_run
+// and the hook both ran --check ~18s apart; each read active=0 before
+// the ~40s pool build, then both launched, breaching parallel 1.
+// --check (non-dry) now holds state/multiturn/check.lock exclusively
+// for the whole decide+launch, and re-reads activeCount immediately
+// before spawning. A second --check whose lock attempt fails launches
+// nothing. Stale lock (holder pid dead) is stolen once; release only
+// deletes our own pid+ts lock. --session additionally aborts pre-open
+// if an earlier-started session is already running (defense in depth
+// if two spawns ever slip through).
+const CHECK_LOCK = `${MT}/check.lock`;
+function acquireCheckLock() {
+  const myTs = Date.now();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(CHECK_LOCK, JSON.stringify({ pid: process.pid, ts: myTs, purpose: "multiturn-check" }), { flag: "wx", mode: 0o600 });
+      return { pid: process.pid, ts: myTs };
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      let cur = null, stale = false;
+      try { cur = JSON.parse(readFileSync(CHECK_LOCK, "utf8")); stale = !pidAlive(cur.pid); }
+      catch { try { stale = Date.now() - statSync(CHECK_LOCK).mtimeMs > 60000; } catch { stale = true; } }
+      if (stale && attempt === 0) { try { unlinkSync(CHECK_LOCK); } catch {} continue; }
+      return { heldBy: cur };
+    }
+  }
+  return { heldBy: null };
+}
+function releaseCheckLock(lock) {
+  if (!lock || lock.heldBy !== undefined) return;
+  try {
+    const cur = JSON.parse(readFileSync(CHECK_LOCK, "utf8"));
+    if (cur.pid === lock.pid && cur.ts === lock.ts) unlinkSync(CHECK_LOCK);
+  } catch {}
+}
+// Stale running records: recorded pid dead + no channel + age>120s can
+// never settle or spend; mark failed_preopen so they stop occupying
+// the parallel slot for 3h. Channel-bearing records are left to
+// --watch. Caller must hold check.lock (or be the session itself).
+function cleanStaleRunning() {
+  const all = channels(); let changed = 0;
+  for (const c of all) {
+    if (c.status === "running" && !c.channelId && c.pid && !pidAlive(c.pid) && Date.now() - Date.parse(c.startedAt) > 120e3) {
+      c.status = "failed_preopen";
+      c.note = `stale running cleaned: pid ${c.pid} dead, no channel opened`;
+      changed++;
+      log({ event: "stale_running_cleaned", id: c.id, pid: c.pid });
+    }
+  }
+  if (changed) saveChannels(all);
+  return changed;
+}
 
 // Tip: effective landed tip wins; absent + multiplier>=70x => 0.10
 // default (newcomer without refund history must not fall back to
@@ -170,12 +255,20 @@ function slotLimit(balance) {
   return (r.streak >= 2 && (r.voucherStreak ?? 0) >= 2) ? 2 : 1;
 }
 function activeCount() {
-  return channels().filter((c) => ACTIVE.includes(c.status) && (c.status !== "running" || pidAlive(c.pid) || Date.now() - Date.parse(c.startedAt) < 3 * 3600e3)).length;
+  return channels().filter((c) => {
+    if (!ACTIVE.includes(c.status)) return false;
+    if (c.status !== "running") return true;
+    if (pidAlive(c.pid)) return true;
+    // Recorded pid dead + no channel + >120s: stale, occupies no slot.
+    // Pid unknown (launcher died before recording) stays fail-closed 3h.
+    if (c.pid && !c.channelId) return Date.now() - Date.parse(c.startedAt) < 120e3;
+    return Date.now() - Date.parse(c.startedAt) < 3 * 3600e3;
+  }).length;
 }
 const poolRow = (c) => ({
   miner: c.miner, operator: c.operator, endpoint: c.endpoint, cap: c.cap, freePlaces: c.freePlaces,
   coopRate: c.coopRate, closed: c.closed, subsetRate: c.subsetRate, subsetClosed: c.subsetClosed,
-  kiyoSuccess: c.kiyoSuccess, kiyoN: c.kiyoN, typicalGn: c.typicalGn, minEscrow: c.minEscrow, source: c.source, catalogAdmitted: c.catalogAdmitted ?? null, gateReasons: c.gateReasons,
+  kiyoSuccess: c.kiyoSuccess, kiyoN: c.kiyoN, typicalGn: c.typicalGn, minEscrow: c.minEscrow, source: c.source, catalogAdmitted: c.catalogAdmitted ?? null, enclaveKey: c.enclaveKey ?? null, gateReasons: c.gateReasons,
 });
 
 // Bare-open escrow floor (SDK planPurchase, no signed offer):
@@ -215,8 +308,34 @@ async function escrowWindowPlan(api, miner, fallbackRate) {
   return plan;
 }
 
+// Pool prefilter bound: highest reserved rate whose bare-open floor
+// still fits ESCROW in the minimum window. cap>bound miners are
+// skipped by buildPool (nearMiss) instead of failing every session
+// pre-open with escrow window <1800s.
+async function maxEscrowRate(api) {
+  try {
+    const finHash = await api.rpc.chain.getFinalizedHead();
+    const at = await api.at(finHash);
+    const tariff = BigInt(at.consts.computeChannel.unconsentedReservationTariff.toString());
+    const blockMs = BigInt(at.consts.babe.expectedBlockTime.toString());
+    if (tariff <= 0n || blockMs <= 0n) return null;
+    const minBlocks = (BigInt(MT_WINDOW_MIN_SECS) * 1000n + blockMs - 1n) / blockMs;
+    return Number(ESCROW / (minBlocks * tariff));
+  } catch { return null; }
+}
+
 // ---------- --check / --dry-run ----------
 async function check(dry) {
+  if (dry) return checkInner(true); // dry-run never launches, no lock
+  const lock = acquireCheckLock();
+  if (lock.heldBy !== undefined) {
+    log({ event: "check_skip", reason: `another multiturn --check holds launch lock (pid ${lock.heldBy?.pid ?? "?"}); not launching` });
+    return;
+  }
+  try { cleanStaleRunning(); return await checkInner(false); }
+  finally { releaseCheckLock(lock); }
+}
+async function checkInner(dry) {
   if (!dry && !existsSync(`${MT}/enabled`)) { log({ event: "check_skip", reason: "multiturn not enabled (no state/multiturn/enabled)" }); return; }
   const r = ramp();
   if (r.paused && !dry) { log({ event: "check_skip", reason: "ramp paused", pauseReason: r.pauseReason }); return; }
@@ -226,22 +345,36 @@ async function check(dry) {
     setTipEnv(f.multX);
     const lim = slotLimit(f.balance), act = activeCount();
     log({ event: "check", multX: f.multX, balance: f.balance, head: f.head, streak: r.streak, voucherStreak: r.voucherStreak ?? 0, slotLimit: lim, active: act, dry, enabled: existsSync(`${MT}/enabled`) });
-    const { pool, nearMiss, funnel } = await buildPool({ log, exclude: new Set(channels().filter((c) => ACTIVE.includes(c.status)).map((c) => c.miner)) });
+    const { pool, nearMiss, funnel } = await buildPool({ log, exclude: new Set(channels().filter((c) => ACTIVE.includes(c.status)).map((c) => c.miner)), maxEscrowRate: await maxEscrowRate(api) });
     log({ event: "pool_funnel", ...funnel });
     log({ event: "pool_top10", candidates: pool.slice(0, 10).map(poolRow) });
     if (nearMiss.length) log({ event: "pool_near_miss_top10", candidates: nearMiss.slice(0, 10).map(poolRow) });
+    if (dry) {
+      // Read-only diagnostics even when gates empty the pool: escrow
+      // window + enclaveKey for gated candidates, else near-miss
+      // candidates that fit the escrow-window rate bound.
+      const diag = pool.length ? pool.slice(0, 3)
+        : nearMiss.filter((c) => c.enclaveKey && (!funnel.maxEscrowRate || (c.cap ?? 0) <= funnel.maxEscrowRate)).slice(0, 3);
+      for (const c of diag) {
+        try { log({ event: "escrow_plan_dry_run", source: pool.length ? "gated" : "nearMiss-diagnostic", enclaveKey: c.enclaveKey ?? null, ...(await escrowWindowPlan(api, c.miner, c.cap)) }); }
+        catch (e) { log({ event: "escrow_plan_dry_run_skip", miner: c.miner, enclaveKey: c.enclaveKey ?? null, error: String(e.message || e).slice(0, 300) }); }
+      }
+      log({ event: "dry_run_no_launch", gated: pool.length, nearMiss: nearMiss.length });
+      return;
+    }
     if (f.multX > FEE_GATE_X) { log({ event: "check_skip", reason: `fee gate: multiplier ${f.multX}x > ${FEE_GATE_X}x` }); return; }
     if (f.balance < MIN_BALANCE) { log({ event: "check_skip", reason: `balance ${f.balance} <${MIN_BALANCE}` }); return; }
     if (!reserveOk(f)) { log({ event: "check_skip", reason: `survival floor ${survivalFloor(f).toFixed(4)} would break: projected ${projectedAfterOpen(f).toFixed(4)}` }); return; }
     if (act >= lim) { log({ event: "check_skip", reason: `slots full ${act}/${lim}` }); return; }
     if (!pool.length) { log({ event: "check_skip", reason: "dynamic pool empty after hard gates (see pool_near_miss_top10)" }); return; }
-    log({ event: "check_ok", miner: pool[0].miner, endpoint: pool[0].endpoint, cap: pool[0].cap, operator: pool[0].operator });
-    if (dry) {
-      for (const c of pool.slice(0, 3)) {
-        try { log({ event: "escrow_plan_dry_run", ...(await escrowWindowPlan(api, c.miner, c.cap)) }); }
-        catch (e) { log({ event: "escrow_plan_dry_run_skip", miner: c.miner, error: String(e.message || e).slice(0, 300) }); }
-      }
-      log({ event: "dry_run_no_launch" }); return;
+    log({ event: "check_ok", miner: pool[0].miner, endpoint: pool[0].endpoint, cap: pool[0].cap, operator: pool[0].operator, enclaveKey: pool[0].enclaveKey ?? null });
+    // Re-verify slots under the launch lock immediately before
+    // spawning: pool build takes ~40s, another launcher/session may
+    // have claimed the parallel slot meanwhile (2026-12-28 race).
+    const act2 = activeCount(), lim2 = slotLimit(f.balance);
+    if (act2 >= lim2) { log({ event: "check_skip", reason: `slots full at launch recheck ${act2}/${lim2}; not launching` }); return; }
+    if (channels().some((c) => ACTIVE.includes(c.status) && c.miner === pool[0].miner && pidAlive(c.pid))) {
+      log({ event: "check_skip", reason: "pool[0] miner already has a running session; not launching" }); return;
     }
     const id = `mt-${Date.now()}`;
     const rec = { id, channelId: null, miner: pool[0].miner, endpoint: pool[0].endpoint, status: "running", startedAt: new Date().toISOString(), turnsDone: 0, totalGn: "0", journalDir: `${MT}/journal-${id}`, pid: null, voucherBefore: await voucherBalance(api, pair.address) };
@@ -290,27 +423,26 @@ const cleanText = (s) => String(s || "")
   .split("\n").filter((line, i, a) => line.trim() === "" || a.indexOf(line) === i).join("\n").trim();
 const estTokens = (msgs) => Math.ceil(msgs.reduce((n, m) => n + m.content.length, 0) / 4);
 
-// minerFetch: refresh x-flop-session-challenge on 503/429/401 and
-// retry with backoff up to 15 minutes (cooperative-settle保底 1).
-function minerFetch(endpoint) {
-  return async (url, opts = {}) => {
-    const deadline = Date.now() + 15 * 60e3;
-    let delay = 2000;
-    for (;;) {
-      const res = await fetch(url, opts);
-      if (![503, 429, 401].includes(res.status) || Date.now() + delay > deadline) return res;
-      try { await res.text(); } catch {}
-      let challenge = null;
-      try {
-        const probe = await fetch(endpoint.replace(/\/$/, "") + "/session/info", { signal: AbortSignal.timeout(10000), headers: { "user-agent": FLOPSCAN_UA } });
-        challenge = probe.headers.get("x-flop-session-challenge");
-      } catch {}
-      log({ event: "miner_fetch_retry", status: res.status, challengeRefreshed: !!challenge, delayMs: delay });
-      await new Promise((r) => setTimeout(r, delay));
-      delay = Math.min(delay * 2, 60000);
-      if (challenge) opts = { ...opts, headers: { ...(opts.headers || {}), "x-flop-session-challenge": challenge } };
-    }
-  };
+// minerFetch: unsigned requests (incl. the 401 handshake that hands
+// back x-flop-session-challenge) pass through untouched. Signed
+// requests (x-flop-challenge present) retry 401/503/429 only by
+// re-signing with signSessionRequest(key, channelId, method,
+// pathname, body, freshChallenge) — captured from the wrapped
+// rt.connect — inside route-capped windows, abort-aware. See
+// local/multiturn_helpers.mjs makeMinerFetch + its HTTP test.
+function minerFetch(endpoint, captured) {
+  return makeMinerFetch(endpoint, captured, {
+    signSessionRequest: cc.signSessionRequest, log, userAgent: FLOPSCAN_UA,
+  });
+}
+// Append to the ordinary timeout list once (0-receipt handoff only).
+function appendOpenChannel(channelId) {
+  const file = `${BASE}/state/open-channels.txt`;
+  let cur = "";
+  try { cur = readFileSync(file, "utf8"); } catch {}
+  if (!cur.split("\n").map((x) => x.trim()).includes(channelId)) {
+    appendFileSync(file, channelId + "\n");
+  }
 }
 
 // ---------- --session ----------
@@ -318,6 +450,25 @@ async function session(id) {
   const all = channels(); const rec = all.find((c) => c.id === id);
   if (!rec) { log({ event: "session_error", id, message: "record not found" }); process.exit(2); }
   const save = () => saveChannels(all);
+  // Single-instance guard: if an earlier-started session is already
+  // running and slots (parallel 1 until ramp 2) are full, abort
+  // pre-open zero-burn instead of breaching parallel. Earlier wins,
+  // so two simultaneous spawns cannot both abort or both spend.
+  {
+    const r = ramp();
+    const lim = (r.streak >= 2 && (r.voucherStreak ?? 0) >= 2) ? 2 : 1;
+    const earlier = all.filter((c) => c.id !== id && c.status === "running" && pidAlive(c.pid)
+      && (Date.parse(c.startedAt) < Date.parse(rec.startedAt)
+        || (Date.parse(c.startedAt) === Date.parse(rec.startedAt) && c.id < id)));
+    if (earlier.length >= lim) {
+      rec.status = "failed_preopen";
+      rec.note = `aborted pre-open: ${earlier.length} earlier multiturn session(s) already running (pid ${earlier.map((c) => c.pid).join(",")}), parallel ${lim}`;
+      save();
+      log({ event: "session_abort_duplicate", id, earlier: earlier.map((c) => c.id), parallel: lim });
+      return;
+    }
+    rec.pid = process.pid; save();
+  }
   const { pair, client, api } = await connect();
   try {
     const f = await chainFacts(api, pair.address);
@@ -326,7 +477,7 @@ async function session(id) {
     if (f.multX > FEE_GATE_X) { rec.status = "failed_preopen"; rec.note = `fee gate ${f.multX}x`; save(); return; }
     if (f.balance < MIN_BALANCE) { rec.status = "failed_preopen"; rec.note = `balance ${f.balance} <${MIN_BALANCE}`; save(); return; }
     if (!reserveOk(f)) { rec.status = "failed_preopen"; rec.note = `survival floor ${survivalFloor(f).toFixed(4)} would break`; save(); return; }
-    const { pool } = await buildPool({ log, exclude: new Set() });
+    const { pool } = await buildPool({ log, exclude: new Set(), maxEscrowRate: await maxEscrowRate(api) });
     // Candidates come only from the gated pool (live-catalog
     // admission checked there); never fall back to the recorded
     // miner unchecked. Recorded miner first only if still gated.
@@ -340,6 +491,7 @@ async function session(id) {
     const corpus = nextCorpus();
     rec.corpus = corpus.title; save();
     let lastErr = null;
+    const openGuard = createOpenGuard(); // one session, never a 2nd channel
     // pre-open skips (catalog/escrow-window) are zero-burn, up to 6 candidates
     for (let attempt = 1; attempt <= Math.min(6, candidates.length); attempt++) {
       if (attempt > 1) {
@@ -364,23 +516,66 @@ async function session(id) {
         const raw = await at.query.modelRegistry.measuredRoots(model.identity.modelHash, PRECISIONS[model.identity.precision]);
         if (!raw?.isSome) throw new Error("no measured root");
         const identity = { ...model.identity, measuredRoot: raw.unwrap().toU8a(true) };
+        // Bare open pins the info-proof enclave_key: re-probe fresh
+        // per attempt; missing/invalid 32-byte hex => zero-spend skip.
+        const info = await probeInfo(candidates[attempt - 1], 6000);
+        const enclaveKey = normalizeEnclaveKeyHex(info.enclaveKey);
+        if (!info.ready || !enclaveKey) throw new Error(`info-proof enclave_key missing/invalid for ${miner}; skipping candidate pre-open`);
         mkdirSync(rec.journalDir, { recursive: true, mode: 0o700 });
         journal = new cc.FileSpendJournal(rec.journalDir, GENESIS, pair.address);
+        // Capture channelId/endBlock into channels.json the moment
+        // the SDK journals opening/open, before any turn returns.
+        const capture = (record) => {
+          if (captureChannelRecord(rec, record)) {
+            save();
+            log({ event: "journal_channel_captured", id, channelId: rec.channelId, endBlock: rec.endBlock ?? null, journalState: record.state });
+          }
+        };
+        const origPutChannel = journal.putChannel.bind(journal);
+        journal.putChannel = async (record) => { capture(record); return origPutChannel(record); };
+        const origCommitTurn = journal.commitTurn.bind(journal);
+        journal.commitTurn = async (record, requestId, result) => {
+          capture(record);
+          if (record.turns > (rec.turnsDone || 0)) { rec.turnsDone = record.turns; save(); }
+          return origCommitTurn(record, requestId, result);
+        };
         const tapi = tippedApi(api, f.multX);
         const submitter = new cc.FlopChainSubmitter(tapi, client.signer, true);
         const worst = (envelope) => cc.worstCaseTurnGn(model.price, model.contextLength, envelope);
         const escrowPlan = await escrowWindowPlan(api, miner, candidates[attempt - 1].cap);
-        log({ event: "escrow_plan", id, attempt, ...escrowPlan });
+        log({ event: "escrow_plan", id, attempt, enclaveKey, ...escrowPlan });
+        const captured = { channelId: null, key: null };
+        const fetchImpl = minerFetch(endpoint, captured);
+        const rt = await cc.createLongSessionRuntime({ api: tapi, endpoint, miner, turnTimeoutSeconds: 600, fetchImpl });
+        // Capture {channelId, key} BEFORE delegating: connect itself
+        // makes signed /session/info + /session/open requests that
+        // minerFetch may need to re-sign on 401/503/429.
+        const origConnect = rt.connect.bind(rt);
+        rt.connect = async (channelId, key, expected, onFrame) => {
+          captured.channelId = channelId; captured.key = key;
+          log({ event: "runtime_connect_capture", id, channelId: rec.channelId });
+          return origConnect(channelId, key, expected, onFrame);
+        };
+        // Bare open only: no indexerUrl and no miner-signed offer
+        // request, so no shared-mailbox offer nonce can collide
+        // (OfferNonceUsed). planPurchase falls to bare openChannel
+        // with the pinned enclaveKey below.
+        rt.offers = async () => [];
+        rt.requestOffer = async () => [];
         sess = await cc.LongSession.open({
-          api: tapi, submitter, journal, miner, endpoint, modelIdentity: identity,
-          fetchImpl: minerFetch(endpoint),
+          api: tapi, runtime: rt, submitter, journal, miner, endpoint, modelIdentity: identity,
+          fetchImpl, enclaveKey: hexToU8a(enclaveKey),
           windowSeconds: escrowPlan.windowSeconds, minOfferWindowSeconds: Math.min(1200, escrowPlan.windowSeconds), maxLockSeconds: Math.max(7200, escrowPlan.windowSeconds),
           maxChannelPlanck: ESCROW, minChannelPlanck: ESCROW, topUpPlanck: ESCROW,
           budgetPlanck: ESCROW, maxFeeMultiplierRaw: 100n * 10n ** 18n,
           maxTurns: TURNS, worstCaseTurnGn: worst, turnTimeoutSeconds: 600,
-          indexerUrl: "https://mailbox.testnet.flop.network", walletEvidence: true,
+          // No indexerUrl (bare open, see above). No walletEvidence:
+          // SDK 0.19 wallet-reconciliation rejects any spend whose
+          // tip !== 0 (atoms(tx.tip) !== 0n), which conflicts with
+          // tippedApi's tip at >=70x; it is nonessential here —
+          // journal txOutcome + --watch reconcile resolve spends.
           beforeSpend: async (kind) => {
-            if (kind === "topUp") throw new Error("topUp forbidden: escrow 1.0 hard cap");
+            openGuard.assertSpend(kind); // topUp refused; opens>0 hard reject
             // Last-second real capacity at best block via SDK
             // readMinerCapacity (not stale static freePlaces): full =>
             // throw before signing, zero burn, caller tries next.
@@ -394,7 +589,10 @@ async function session(id) {
               if (/capacity full/.test(String(e.message || e))) throw e;
               log({ event: "before_spend_capacity_unavailable", id, miner, error: String(e.message || e).slice(0, 200) });
             }
-            if (!(await probeReady(c, 5000))) throw new Error("miner not ready at beforeSpend");
+            const readyInfo = await probeInfo(c, 5000);
+            if (!readyInfo.ready) throw new Error("miner not ready at beforeSpend");
+            if (normalizeEnclaveKeyHex(readyInfo.enclaveKey) !== enclaveKey) throw new Error("enclave_key rotated at beforeSpend; skipping candidate pre-open");
+            if (kind === "open") openGuard.markOpen();
           },
         });
         const system = { role: "system", content: "You are a meticulous analyst. Answer precisely, cite details from the provided text, and build on earlier answers. /no_think" };
@@ -422,8 +620,24 @@ async function session(id) {
             messages = messages.map((m) => m.role === "user" && m.content.includes(corpus.title) ? { ...m, content: m.content.slice(0, Math.floor(m.content.length * 0.85)) } : m);
           }
           const envelope = { version: "flop.chat-turn.v1", model: MODEL, messages, max_tokens: maxTokens };
+          if (turn >= 1) {
+            const guard = await allowanceGuard(api, rec, totalGn, worst(envelope));
+            if (!guard.ok) {
+              log({ event: "allowance_guard_break", id, turn, turnsDone: rec.turnsDone, needBlock: guard.needBlock?.toString(), limitBlock: guard.limitBlock?.toString(), allowRate: guard.allowRate?.toString() });
+              break; // allowanceWait + timedClose keep completed turns
+            }
+          }
           let text = ""; const ts = Date.now();
-          const res = await sess.turn(envelope, { requestId: `${id}-t${turn}`, onText: (s) => { text += s; } });
+          let res;
+          try {
+            res = await sess.turn(envelope, { requestId: `${id}-t${turn}`, onText: (s) => { text += s; } });
+          } catch (e) {
+            if (isBudgetOrAllowance(e) && rec.turnsDone >= 1) {
+              log({ event: "budget_allowance_break", id, turn, turnsDone: rec.turnsDone, code: e.code, message: String(e.message || e).slice(0, 300) });
+              break; // allowanceWait + timedClose keep completed turns
+            }
+            throw e;
+          }
           const secs = (Date.now() - ts) / 1000;
           totalGn += res.receipt.gN;
           rec.channelId = res.channelId; rec.turnsDone = turn + 1; rec.totalGn = totalGn.toString(); save();
@@ -445,6 +659,12 @@ async function session(id) {
       } catch (e) {
         lastErr = e;
         const msg = String(e.message || e);
+        // Journal capture may have raced the error: re-read the
+        // journal claim/record before deciding 0-turn vs pre-open.
+        if (!rec.channelId) {
+          const jc0 = journalClaim(rec);
+          if (jc0?.channelId) { rec.channelId = jc0.channelId; if (jc0.endBlock) rec.endBlock = jc0.endBlock; save(); }
+        }
         log({ event: "session_attempt_error", id, attempt, miner, code: e.code, message: msg.slice(0, 500), channelId: rec.channelId, turnsDone: rec.turnsDone });
         if (/State already discarded/i.test(msg)) {
           // outcomeWithoutHistory fallback: journal claim decides —
@@ -460,11 +680,26 @@ async function session(id) {
           alert(`multiturn ${id} channel ${rec.channelId} error after turn ${rec.turnsDone} (${msg.slice(0, 200)}); cooperative close attempted, settle-watch owns it`);
           return;
         }
-        if (rec.channelId) {
-          // 0-receipt: handoff to ordinary timeout list, no void/pause
+        if (rec.channelId && rec.turnsDone < 2) {
+          // Channel exists, <2 turns: zero-receipt handoff to the
+          // ordinary timeout list and exit — never retry the next
+          // candidate, never mark failed_preopen, no void/pause.
           rec.status = "zero_receipt_handoff"; rec.note = msg.slice(0, 300); save();
-          appendFileSync(`${BASE}/state/open-channels.txt`, rec.channelId + "\n");
-          log({ event: "zero_receipt_handoff", id, channelId: rec.channelId });
+          appendOpenChannel(rec.channelId);
+          log({ event: "zero_receipt_handoff", id, channelId: rec.channelId, turnsDone: rec.turnsDone });
+          if (journal) await journal.release().catch(() => {});
+          return;
+        }
+        if (isFrozenOrUnconfirmed(e)) {
+          // Unresolved spend freezes all further purchases: break
+          // the attempt loop now; --watch reconciles the journal
+          // after era expiry instead of burning more attempts.
+          rec.status = "failed_preopen";
+          rec.note = `spending frozen/unconfirmed, attempt loop broken: ${msg.slice(0, 240)}`;
+          save();
+          log({ event: "session_frozen_break", id, attempt, code: e.code, name: e.name });
+          alert(`multiturn ${id} spending frozen/unconfirmed (${msg.slice(0, 200)}); attempt loop broken, watch will reconcile journal after era expiry`);
+          if (journal) await journal.release().catch(() => {});
           return;
         }
         // Pre-open failure: release the spend-journal lock before
@@ -487,6 +722,38 @@ async function timedClose(sess, id) {
   if (!report) log({ event: "close_timeout", id, note: "close() exceeded 600s; settle-watch owns settlement" });
   return report;
 }
+// Finalized allowance inputs for a channel: authoredOpenedAt,
+// endBlock, allowRate = min(snapshotCap, currentCap).
+async function readAllowanceInputs(api, rec) {
+  const finHash = await api.rpc.chain.getFinalizedHead();
+  const head = (await api.rpc.chain.getHeader(finHash)).number.toNumber();
+  const chOpt = await api.query.computeChannel.channels.at(finHash, rec.channelId);
+  if (!chOpt?.isSome) return null;
+  const ch = chOpt.unwrap();
+  let authored = Number(ch.openedAt.toString());
+  try { const ao = await api.query.computeChannel.channelAuthoredOpenedAt.at(finHash, rec.channelId); if (ao?.isSome) authored = Number(ao.unwrap().toString()); } catch {}
+  const maxDur = Number(ch.sla.maxDuration.toString());
+  const endBlock = Number(ch.openedAt.toString()) + maxDur;
+  let snap = null, cur = null;
+  try { const sn = await api.query.computeChannel.channelCalibrationSnapshots.at(finHash, rec.channelId); const v = sn?.isSome ? sn.unwrap() : sn; if (v?.capGflopsPerSec) snap = BigInt(v.capGflopsPerSec.toString()); } catch {}
+  try { const bc = await api.query.hwCalibration.benchmarkBurstCaps.at(finHash, rec.miner); const v = bc?.isSome ? bc.unwrap() : bc; if (v?.capGflopsPerSec) cur = BigInt(v.capGflopsPerSec.toString()); } catch {}
+  const allowRate = snap !== null && cur !== null ? (snap < cur ? snap : cur) : (snap ?? cur);
+  return { head, authoredOpenedAt: authored, endBlock, allowRate };
+}
+// Turn>=1 window guard: authoredOpenedAt +
+// ceilDiv(totalGn + worstGn, allowRate) <= endBlock - 100, else break
+// to allowanceWait + timedClose and keep completed turns.
+async function allowanceGuard(api, rec, totalGn, worstGn) {
+  if (!rec.channelId) return { ok: true, reason: "no channel yet" };
+  try {
+    const inputs = await readAllowanceInputs(api, rec);
+    if (!inputs) return { ok: true, reason: "channel not on chain" };
+    return allowanceGuardDecision({ ...inputs, totalGn, worstGn });
+  } catch (e) {
+    log({ event: "allowance_guard_unavailable", id: rec.id, message: String(e.message || e).slice(0, 200) });
+    return { ok: true, reason: "inputs unavailable" };
+  }
+}
 // Wait for calibrated allowance blocks before close():
 // authoredOpenedAt + ceilDiv(aggGn, min(snapshotCap,currentCap)) + 2,
 // never past endBlock-100. Finalized head only.
@@ -494,21 +761,10 @@ async function allowanceWait(api, rec, totalGn) {
   if (!rec.channelId || totalGn <= 0n) return;
   try {
     for (;;) {
-      const finHash = await api.rpc.chain.getFinalizedHead();
-      const head = (await api.rpc.chain.getHeader(finHash)).number.toNumber();
-      const chOpt = await api.query.computeChannel.channels.at(finHash, rec.channelId);
-      if (!chOpt?.isSome) return;
-      const ch = chOpt.unwrap();
-      let authored = Number(ch.openedAt.toString());
-      try { const ao = await api.query.computeChannel.channelAuthoredOpenedAt.at(finHash, rec.channelId); if (ao?.isSome) authored = Number(ao.unwrap().toString()); } catch {}
-      const maxDur = Number(ch.sla.maxDuration.toString());
-      const endBlock = Number(ch.openedAt.toString()) + maxDur;
-      let snap = null, cur = null;
-      try { const sn = await api.query.computeChannel.channelCalibrationSnapshots.at(finHash, rec.channelId); const v = sn?.isSome ? sn.unwrap() : sn; if (v?.capGflopsPerSec) snap = BigInt(v.capGflopsPerSec.toString()); } catch {}
-      try { const bc = await api.query.hwCalibration.benchmarkBurstCaps.at(finHash, rec.miner); const v = bc?.isSome ? bc.unwrap() : bc; if (v?.capGflopsPerSec) cur = BigInt(v.capGflopsPerSec.toString()); } catch {}
-      const cap = snap !== null && cur !== null ? (snap < cur ? snap : cur) : (snap ?? cur);
-      if (!cap || cap <= 0n) return;
-      const needBlock = authored + Number((totalGn + cap - 1n) / cap) + 2;
+      const inputs = await readAllowanceInputs(api, rec);
+      if (!inputs || !inputs.allowRate || inputs.allowRate <= 0n) return;
+      const { head, authoredOpenedAt, endBlock, allowRate } = inputs;
+      const needBlock = authoredOpenedAt + Number((totalGn + allowRate - 1n) / allowRate) + 2;
       const target = Math.min(needBlock, endBlock - 100);
       log({ event: "allowance_wait", id: rec.id, head, needBlock, endBlock, target });
       if (head >= target) return;
@@ -612,10 +868,114 @@ async function settleFeeGate(api, pair, jc, channelId, phase = "forceSettle") {
     return { ok: forceFee + finalizeFee <= SETTLE_FEE_GATE, forceFee, finalizeFee, sum: forceFee + finalizeFee };
   } catch (e) { return { ok: false, reason: String(e.message || e).slice(0, 200) }; }
 }
+
+function journalSpendEntries(rec) {
+  const entries = [];
+  try {
+    for (const name of readdirSync(rec.journalDir)) {
+      if (!name.startsWith("spend-") || !name.endsWith(".json")) continue;
+      const d = readJson(`${rec.journalDir}/${name}`, null);
+      for (const e of d?.entries || []) entries.push(e);
+    }
+  } catch {}
+  return entries;
+}
+// Raw era-window scan without historical state: getBlockHash +
+// getBlock only (api.at(oldHash) is what throws State already
+// discarded). Found/not-found + channel presence at the finalized
+// head (or a journal record that already reached open/orphaned with
+// an endBlock, for channels since closed and pruned) decides.
+async function rawTxOutcome(api, journal, entry) {
+  const birth = Number(entry.eraBirth), period = Number(entry.eraPeriod);
+  if (!Number.isFinite(birth) || !Number.isFinite(period) || period <= 0 || period > 4096) return "unknown";
+  let found = false;
+  for (let start = birth; start <= birth + period && !found; start += 8) {
+    const heights = [];
+    for (let h = start; h <= Math.min(start + 7, birth + period); h++) heights.push(h);
+    const blocks = await Promise.all(heights.map(async (h) => {
+      const hash = await api.rpc.chain.getBlockHash(h);
+      return (await api.rpc.chain.getBlock(hash)).block;
+    }));
+    for (const block of blocks) {
+      for (const tx of block.extrinsics) {
+        if (tx.hash.toHex() === entry.txHash) { found = true; break; }
+      }
+      if (found) break;
+    }
+  }
+  let channelExists = false;
+  try {
+    const finHash = await api.rpc.chain.getFinalizedHead();
+    const chOpt = await api.query.computeChannel.channels.at(finHash, entry.channel);
+    channelExists = !!chOpt?.isSome;
+  } catch {}
+  if (!channelExists) {
+    try {
+      const rec0 = journal.state().channels.find((c) => c.channel === entry.channel);
+      channelExists = !!rec0 && ["open", "closing", "orphaned", "closed"].includes(rec0.state) && Number(rec0.endBlock) > 0;
+    } catch {}
+  }
+  return rawTxOutcomeDecision({ found, channelExists, kind: entry.kind });
+}
+function rawJournalReader(api, journal) {
+  return {
+    txOutcome: (entry) => rawTxOutcome(api, journal, entry),
+    async channel(id) {
+      const finHash = await api.rpc.chain.getFinalizedHead();
+      const head = (await api.rpc.chain.getHeader(finHash)).number.toNumber();
+      const channelId = typeof id === "string" ? id : "0x" + Buffer.from(id).toString("hex");
+      const raw = await api.query.computeChannel.channels.at(finHash, channelId);
+      if (!raw?.isSome) return { block: BigInt(head), channel: null };
+      const c = raw.unwrap();
+      return { block: BigInt(head), channel: { state: c.state.type, openedAt: BigInt(c.openedAt.toString()), maxDuration: BigInt(c.sla.maxDuration.toString()) } };
+    },
+  };
+}
+// Auto-unfreeze: an unresolved spend past its era at the finalized
+// head is reconciled (submits nothing) so later sessions are not
+// frozen forever. No walletEvidence reader (tip!==0 conflict, see
+// LongSession.open). State already discarded => raw scan fallback.
+async function reconcileExpiredJournal(api, pair, rec, head) {
+  const expired = expiredUnresolvedSpends(journalSpendEntries(rec), head);
+  if (!expired.length) return false;
+  const journal = new cc.FileSpendJournal(rec.journalDir, GENESIS, pair.address);
+  try {
+    await journal.acquire();
+  } catch (e) {
+    log({ event: "journal_reconcile_locked", id: rec.id, message: String(e.message || e).slice(0, 200) });
+    return false;
+  }
+  try {
+    let report;
+    try {
+      report = await cc.reconcileSpendJournal(journal, cc.createJournalChainReader(api));
+    } catch (e) {
+      if (!/State already discarded/i.test(String(e.message || e))) throw e;
+      log({ event: "journal_reconcile_raw_fallback", id: rec.id, reason: "State already discarded" });
+      report = await cc.reconcileSpendJournal(journal, rawJournalReader(api, journal));
+    }
+    log({ event: "journal_reconciled", id: rec.id, expired: expired.map((e) => e.txHash), unresolved: report.unresolved });
+    if (report.unresolved.length) alert(`multiturn ${rec.id} journal reconcile left unresolved spends ${report.unresolved.join(",")}`);
+    const jc = journalClaim(rec);
+    if (jc?.channelId && !rec.channelId) rec.channelId = jc.channelId;
+    if (jc?.endBlock) rec.endBlock = jc.endBlock;
+    return true;
+  } catch (e) {
+    log({ event: "journal_reconcile_error", id: rec.id, message: String(e.message || e).slice(0, 300) });
+    alert(`multiturn ${rec.id} journal reconcile failed: ${String(e.message || e).slice(0, 200)}`);
+    return false;
+  } finally {
+    await journal.release().catch(() => {});
+  }
+}
 async function watch() {
   const all = channels();
   const act = all.filter((c) => ACTIVE.includes(c.status));
-  if (!act.length) { log({ event: "watch_idle" }); return; }
+  // Unresolved journal spends freeze future sessions even when the
+  // owning record is no longer active: scan every journal, not just
+  // active records, before deciding watch is idle.
+  const withUnresolved = all.filter((c) => journalSpendEntries(c).some((e) => e.status === "pending" || e.status === "ambiguous"));
+  if (!act.length && !withUnresolved.length) { log({ event: "watch_idle" }); return; }
   const { pair, client, api } = await connect();
   try {
     const f = await chainFacts(api, pair.address);
@@ -623,6 +983,17 @@ async function watch() {
     const tapi = tippedApi(api, f.multX);
     const submitter = new cc.FlopChainSubmitter(tapi, client.signer, true);
     const chainClient = new cc.ComputeChannelChainClient(submitter);
+    const seenJournals = new Set();
+    for (const rec of withUnresolved) {
+      if (seenJournals.has(rec.journalDir)) continue;
+      seenJournals.add(rec.journalDir);
+      const expired = expiredUnresolvedSpends(journalSpendEntries(rec), f.head);
+      if (!expired.length) {
+        log({ event: "watch_unresolved_not_expired", id: rec.id, head: f.head });
+        continue;
+      }
+      await reconcileExpiredJournal(api, pair, rec, f.head);
+    }
     for (const rec of act) {
       const jc = journalClaim(rec);
       if (jc?.channelId && !rec.channelId) rec.channelId = jc.channelId;
@@ -658,7 +1029,7 @@ async function watch() {
       // 0-receipt expired: handoff to ordinary timeout list
       if (!jc?.claim && (rec.turnsDone ?? 0) < 2 && rec.endBlock && f.head > rec.endBlock) {
         rec.status = "zero_receipt_handoff";
-        appendFileSync(`${BASE}/state/open-channels.txt`, rec.channelId + "\n");
+        appendOpenChannel(rec.channelId);
         log({ event: "zero_receipt_handoff", id: rec.id, channelId: rec.channelId, note: "expired, no claim; timeout list owns escrow, no void/pause" });
         continue;
       }

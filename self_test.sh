@@ -285,6 +285,19 @@ def escrow_window_mirror(rate, tariff=41335978835, escrow=10**18, desired=3600, 
     window = min(desired, max_blocks)
     if window < minimum: return None
     return (window, rate * window * tariff <= escrow)
+def mt_launch_decision(lock_held_by_alive, active_at_recheck, slot_limit):
+    # Mirror multiturn --check launch lock + spawn recheck: a second
+    # --check (heartbeat vs hook) never launches while lock held, and
+    # slots are re-verified after pool build before spawning.
+    if lock_held_by_alive: return 'skip-lock-held'
+    if active_at_recheck >= slot_limit: return 'skip-slots-full-recheck'
+    return 'launch'
+def mt_session_duplicate(earlier_running_alive, slot_limit):
+    # Mirror --session guard: earlier-started session wins the slot.
+    return 'abort-preopen' if earlier_running_alive >= slot_limit else 'proceed'
+def mt_stale_running(status, pid_alive, channel_id, age_secs):
+    # Mirror cleanStaleRunning/activeCount stale rule.
+    return status == 'running' and not pid_alive and not channel_id and age_secs > 120
 cases = [
     ('bal5 @70x single opens (newcomer grant)', single_open(5, 70), True),
     ('bal3.3 @70x single holds', single_open(3.3, 70), False),
@@ -561,6 +574,18 @@ cases = [
     ('escrow window rate4864 desired3600', escrow_window_mirror(4864), (3600, True)),
     ('escrow window rate18208 too high skip', escrow_window_mirror(18208), None),
     ('escrow window old14400 rate9528 exceeds', 9528*14400*41335978835 > 10**18, True),
+    ('mt lock second check never launches', mt_launch_decision(True, 0, 1), 'skip-lock-held'),
+    ('mt lock held even slots free parallel2', mt_launch_decision(True, 0, 2), 'skip-lock-held'),
+    ('mt recheck slots full after pool build', mt_launch_decision(False, 1, 1), 'skip-slots-full-recheck'),
+    ('mt recheck parallel2 one active launches', mt_launch_decision(False, 1, 2), 'launch'),
+    ('mt recheck parallel2 two active skips', mt_launch_decision(False, 2, 2), 'skip-slots-full-recheck'),
+    ('mt session duplicate earlier wins parallel1', mt_session_duplicate(1, 1), 'abort-preopen'),
+    ('mt session no earlier proceeds', mt_session_duplicate(0, 1), 'proceed'),
+    ('mt session parallel2 one earlier proceeds', mt_session_duplicate(1, 2), 'proceed'),
+    ('mt stale dead pid no channel cleaned', mt_stale_running('running', False, None, 3600), True),
+    ('mt stale live pid never cleaned', mt_stale_running('running', True, None, 3600), False),
+    ('mt stale channel-bearing left to watch', mt_stale_running('running', False, '0xabc', 3600), False),
+    ('mt stale young record not cleaned', mt_stale_running('running', False, None, 60), False),
 
 ]
 bad = 0
@@ -569,3 +594,9 @@ for name, got, want in cases:
     print(('PASS ' if ok else 'FAIL ') + name)
 sys.exit(1 if bad else 0)
 PY
+py_rc=$?
+node local/multiturn_helpers_test.mjs
+helpers_rc=$?
+node local/multiturn_minerfetch_http_test.mjs
+http_rc=$?
+[ $py_rc -eq 0 ] && [ $helpers_rc -eq 0 ] && [ $http_rc -eq 0 ]

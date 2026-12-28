@@ -36,6 +36,7 @@ import { connectApi } from './rpc_failover.mjs'; // Batch A: genesis-verified ba
 import { cryptoWaitReady } from '@polkadot/util-crypto';
 import { readFileSync, writeFileSync, existsSync, appendFileSync } from 'node:fs';
 import { withTxLock } from './tx_lock.mjs';
+import { timeoutExcluded } from './multiturn_helpers.mjs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -341,12 +342,13 @@ try {
         continue; }
       const openedAt = ch.openedAt.toNumber();
       const maxDuration = ch.sla.maxDuration.toNumber();
-      // Batch B structural exclusion: maxDuration >3600 blocks is a
-      // multi-turn window (single-turn max ~1200); never timeout it
-      // here even if tracking lists disagree — settle-watch owns it.
+      // Structural exclusion: maxDuration >=1800 blocks is a
+      // multi-turn window (bare-open sizing never goes below 1800s;
+      // single-turn max ~1200); never timeout it here even if
+      // tracking lists disagree — settle-watch owns it.
       // 0-receipt handoff channels are the exception: they are in
       // multiturn channels.json with status zero_receipt_handoff.
-      if (maxDuration > 3600 && !zeroReceiptIds.has(channelId)) { console.log(`tracked channel ${channelId} maxDuration=${maxDuration}>3600 multi-turn window; excluding from timeout recovery`); keep.push(channelId); continue; }
+      if (timeoutExcluded(maxDuration, zeroReceiptIds.has(channelId))) { console.log(`tracked channel ${channelId} maxDuration=${maxDuration}>=1800 multi-turn window; excluding from timeout recovery`); keep.push(channelId); continue; }
       const escrow = Number(BigInt(ch.escrow.toString())) / 1e18;
       console.log(`${ackDeadline !== null ? 'pendingAck' : 'open'} channel ${channelId} miner=${ch.miner.toString()} escrow=${escrow} openedAt=${openedAt} maxDuration=${maxDuration}${ackDeadline !== null ? ` ackDeadline=${ackDeadline}` : ''} head=${head} ageBlocks=${head - openedAt}`);
       if (!isExpired(ch, head)) { console.log('  not expired yet; leaving it'); keep.push(channelId); continue; }

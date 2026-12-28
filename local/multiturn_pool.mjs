@@ -21,6 +21,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
+import { normalizeEnclaveKeyHex } from "./multiturn_helpers.mjs";
 import { fileURLToPath } from "node:url";
 
 const BASE = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -145,22 +146,29 @@ function ss58Pubkey(addr) {
 
 // info-proof ready check: ready==true AND genesis match AND account_id
 // == miner pubkey (third-party directory must not redirect escrow).
-export async function probeReady(c, timeoutMs = 6000) {
+// Also returns enclave_key, validated as 32-byte hex: bare openChannel
+// pins it (no indexer/offer), so a candidate without a valid
+// enclave_key is skipped at pool/open time, zero spend.
+export async function probeInfo(c, timeoutMs = 6000) {
   try {
     const r = await fetch(c.endpoint.replace(/\/$/, "") + "/session/info-proof", {
       method: "POST", signal: AbortSignal.timeout(timeoutMs),
       headers: { "content-type": "application/json", "user-agent": FLOPSCAN_UA },
       body: JSON.stringify({ challenge: randomBytes(32).toString("hex") }),
     });
-    if (!r.ok) return false;
+    if (!r.ok) return { ready: false, enclaveKey: null };
     const j = await r.json();
-    if (j.ready !== true) return false;
+    if (j.ready !== true) return { ready: false, enclaveKey: null };
     const gh = String(j.genesis_hash || "").toLowerCase().replace(/^0x/, "");
-    if (gh !== GENESIS) return false;
+    if (gh !== GENESIS) return { ready: false, enclaveKey: null };
     const acct = String(j.account_id || "").toLowerCase().replace(/^0x/, "");
     const want = ss58Pubkey(c.miner) || String(c.accountId || "").toLowerCase().replace(/^0x/, "");
-    return !!acct && (!want || acct === want);
-  } catch { return false; }
+    if (!acct || (want && acct !== want)) return { ready: false, enclaveKey: null };
+    return { ready: true, enclaveKey: normalizeEnclaveKeyHex(j.enclave_key) };
+  } catch { return { ready: false, enclaveKey: null }; }
+}
+export async function probeReady(c, timeoutMs = 6000) {
+  return (await probeInfo(c, timeoutMs)).ready;
 }
 
 async function mapLimit(items, limit, fn) {
@@ -270,7 +278,7 @@ async function catalogAdmitted(log) {
   }
 }
 
-export async function buildPool({ log = () => {}, exclude = new Set(), probe = true } = {}) {
+export async function buildPool({ log = () => {}, exclude = new Set(), probe = true, maxEscrowRate = null } = {}) {
   await refreshTables(log);
   const funnel = {};
   let pool = entries();
@@ -309,10 +317,14 @@ export async function buildPool({ log = () => {}, exclude = new Set(), probe = t
   funnel.kiyoFresh = !!kiyoFresh;
 
   if (probe) {
-    const ready = await mapLimit(pool, 16, (c) => probeReady(c));
-    pool = pool.filter((_, i) => ready[i]);
+    const infos = await mapLimit(pool, 16, (c) => probeInfo(c));
+    pool = pool.filter((c, i) => {
+      c.enclaveKey = infos[i].enclaveKey;
+      return infos[i].ready && !!infos[i].enclaveKey;
+    });
   }
   funnel.ready = pool.length;
+  funnel.enclaveKeyOk = pool.filter((c) => !!c.enclaveKey).length;
 
   // flopscan coop stats for survivors (cache 1h)
   mkdirSync(STATE, { recursive: true });
@@ -337,11 +349,18 @@ export async function buildPool({ log = () => {}, exclude = new Set(), probe = t
     if (c.coopRate === null || c.closed < 5) reasons.push(`coop sample closed=${c.closed}<5`);
     else if (c.coopRate < 0.80) reasons.push(`coop ${(c.coopRate).toFixed(3)}<0.80`);
     if (c.subsetClosed >= 5 && (c.subsetRate ?? 0) < 0.85) reasons.push(`subset coop ${(c.subsetRate ?? 0).toFixed(3)}<0.85 (n=${c.subsetClosed})`);
+    // Escrow-window prefilter: cap is the pool's rate proxy; above
+    // maxEscrowRate the bare-open floor cannot fit escrow 1.0 in the
+    // minimum 1800s window, so the session would fail pre-open every
+    // time. Skip here (nearMiss) instead of burning session attempts.
+    if (maxEscrowRate && (c.cap ?? 0) > maxEscrowRate) reasons.push(`cap ${c.cap} > escrow-window max rate ${maxEscrowRate} (window<1800s at escrow 1.0)`);
     // kiyo sort-only: never a gate reason.
     if (c.minEscrow === null && !(c.subsetClosed >= 5 && (c.subsetRate ?? 0) >= 0.85)) reasons.push(`min_escrow unknown, no escrow~1.0 subset proof (n=${c.subsetClosed})`);
     (reasons.length ? nearMiss : gated).push({ ...c, gateReasons: reasons });
   }
   funnel.gated = gated.length;
+  funnel.maxEscrowRate = maxEscrowRate;
+  funnel.escrowWindowOk = pool.filter((c) => !maxEscrowRate || (c.cap ?? 0) <= maxEscrowRate).length;
 
   const rank = (a, b) =>
     ((b.freePlaces ?? 0) >= 3) - ((a.freePlaces ?? 0) >= 3) ||
