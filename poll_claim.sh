@@ -217,6 +217,114 @@ residential_ensure_active
 # 余额巡检：每 20 次尝试前查一次链上余额（首次也查）。
 # 覆盖「grant 已到账但 CLI 响应丢失/超时」的情况——不只靠 exit 0 停机。
 # 查不到余额不阻塞领币，继续尝试；余额 > 0.5 视为 grant 到账并停机（花费后剩 ~0.12 找零不触发），心跳负责花费。
+# LEAKFIX 2026-12-28 (fix 2): a faucet HTTP 200 / success / txHash alone
+# must NEVER clear top-fee-unlock / cycle-lock / settled-since-grant or
+# be reported as a new grant. Duplicate/delayed success responses (same
+# grant re-reported on another line, or arriving after the balance
+# already included it) were resetting counters/locks for money that had
+# already been accounted. Clearing requires BOTH a measured on-chain
+# balance jump >=4.0 against the recorded baseline in
+# state/grant-accounting.json AND a txHash not already verified there
+# (shared with daily_run.sh, which resets the baseline to its measured
+# closing balance each heartbeat and records/dedups txHashes on its
+# own jump-based reset). Baseline ratchet: drops and small (<4.0)
+# increases move the baseline (spend/refund explained); a >=4.0 jump
+# freezes it until a success response verifies against it, so a grant
+# landing before its delayed HTTP 200 is still provable.
+grant_baseline_update() { # $1=measured balance
+  python3 - "$STATE/grant-accounting.json" "$1" "$STATE/last-balance.txt" <<'BASEPY' 2>/dev/null
+import json, os, sys, time
+path, free = sys.argv[1], float(sys.argv[2])
+try: d = json.load(open(path))
+except Exception: d = {}
+base = d.get('baselineBalance')
+if base is None:
+    base = free
+    try:
+        last = float(open(sys.argv[3]).read().strip())
+        base = min(base, last)
+    except Exception:
+        pass
+    d['baselineBalance'] = base; d['baselineTs'] = int(time.time())
+elif free < float(base) or free - float(base) < 4.0:
+    d['baselineBalance'] = free; d['baselineTs'] = int(time.time())
+d.setdefault('verified', []); d.setdefault('pending', [])
+tmp = path + '.tmp'; json.dump(d, open(tmp, 'w')); os.replace(tmp, path)
+BASEPY
+}
+# Prints one decision line: "<decision> mint=<0|1> jump=<x|?> baseline=<x|?> tx=<hash|->"
+# verified          jump>=4 + new txHash: record verified, caller clears+reports+mints
+# duplicate         txHash already verified: no clear/report; mint only if the
+#                   recorded nonce is the current one (that nonce is consumed)
+# pending           new txHash, no jump yet: record pending, keep nonce+counters,
+#                   caller re-asks with same nonce while balance finalizes
+# pending-confirmed pending seen >=3 times or >=90s, still no jump: balance
+#                   already included it / baseline was stale; record verified
+#                   WITHOUT clearing (fail closed on counters), mint fresh
+#                   nonce so claiming progresses instead of looping forever
+grant_decision() { # $1=txHash $2=balance_now $3=balance_before_success
+  python3 - "$STATE/grant-accounting.json" "$1" "$NONCE" "$2" "$3" "$STATE/last-balance.txt" <<'DECISIONPY' 2>/dev/null || echo "pending mint=0 jump=? baseline=? tx=${1:--}"
+import json, os, sys, time
+path, txhash, nonce = sys.argv[1], sys.argv[2].strip(), str(sys.argv[3])
+def num(x):
+    try: return float(x)
+    except Exception: return None
+bal_now, bal_before = num(sys.argv[4]), num(sys.argv[5])
+now = int(time.time())
+try: d = json.load(open(path))
+except Exception: d = {}
+verified = list(d.get('verified') or [])
+pending = list(d.get('pending') or [])
+base = num(d.get('baselineBalance'))
+if base is None:
+    cands = [x for x in (bal_before,) if x is not None]
+    try: cands.append(float(open(sys.argv[6]).read().strip()))
+    except Exception: pass
+    base = min(cands) if cands else bal_now
+jump = (bal_now - base) if (bal_now is not None and base is not None) else None
+def save(baseline):
+    out = {'baselineBalance': baseline, 'baselineTs': now,
+           'verified': verified[-50:], 'pending': pending[-20:]}
+    tmp = path + '.tmp'; json.dump(out, open(tmp, 'w')); os.replace(tmp, path)
+def fmt(x): return '?' if x is None else f'{x:.4f}'
+key = txhash or f'nonce:{nonce}'
+for v in verified:
+    if txhash and v.get('txHash') == txhash:
+        mint = 1 if str(v.get('nonce')) == nonce else 0
+        save(base)
+        print(f"duplicate mint={mint} jump={fmt(jump)} baseline={fmt(base)} tx={txhash}")
+        raise SystemExit(0)
+if jump is not None and jump >= 4.0:
+    pending = [q for q in pending if (q.get('txHash') or f"nonce:{q.get('nonce')}") != key]
+    verified.append({'txHash': txhash or None, 'nonce': nonce, 'ts': now,
+                     'balanceAfter': bal_now, 'baselineBefore': base,
+                     'cleared': True, 'source': 'poll'})
+    save(bal_now)
+    print(f"verified mint=1 jump={fmt(jump)} baseline={fmt(base)} tx={txhash or '-'}")
+    raise SystemExit(0)
+entry = None
+for q in pending:
+    if (q.get('txHash') or f"nonce:{q.get('nonce')}") == key:
+        entry = q; break
+if entry is None:
+    entry = {'txHash': txhash or None, 'nonce': nonce, 'firstSeenTs': now,
+             'seen': 0, 'baselineBefore': base, 'balanceSeen': bal_now}
+    pending.append(entry)
+entry['seen'] = int(entry.get('seen') or 0) + 1
+entry['ts'] = now; entry['balanceSeen'] = bal_now
+if entry['seen'] >= 3 or now - int(entry.get('firstSeenTs') or now) >= 90:
+    pending = [q for q in pending if q is not entry]
+    if txhash:
+        verified.append({'txHash': txhash, 'nonce': nonce, 'ts': now,
+                         'balanceAfter': bal_now, 'baselineBefore': base,
+                         'cleared': False, 'source': 'poll-delayed-no-jump'})
+    save(bal_now if bal_now is not None else base)
+    print(f"pending-confirmed mint=1 jump={fmt(jump)} baseline={fmt(base)} tx={txhash or '-'}")
+else:
+    save(base)
+    print(f"pending mint=0 jump={fmt(jump)} baseline={fmt(base)} tx={txhash or '-'}")
+DECISIONPY
+}
 check_balance() {
   local out free
   free="?"
@@ -238,6 +346,7 @@ except Exception: print('?')" 2>/dev/null)
   fi
   log "balance check (attempt $ATTEMPT): free=$free"
   BAL_LAST="$free"
+  grant_baseline_update "$free"
   # User decision 2026-12-09: poll keeps claiming after a grant (spend may
   # fail; refill claiming continues). Balance check is log-only, never stops.
 }
@@ -328,10 +437,35 @@ while true; do
   CODE=$?
   ERR=$(cat /tmp/flop_poll_err.txt 2>/dev/null | head -c 300)
   if echo "$OUT" | grep -qE '"success": *true|"ok": *true|"txHash"'; then
-    log "attempt $ATTEMPT ($LABEL): GRANT LANDED! $(echo "$OUT" | head -c 400)"
-    NONCE=$(date +%s%3N); echo "$NONCE" > "$BASE/state/pending-nonce.txt"; rm -f "$BASE/state/settled-since-grant" "$BASE/state/cycle-lock.json"
-    python3 -c "import json,time,os; p='$BASE/state/top-fee-unlock.json'; d=json.load(open(p)) if os.path.exists(p) else {}; json.dump({'high_since':d.get('high_since'),'failed_burns':[],'cycle_failed_burns':0,'cycle_started_at':int(time.time())},open(p,'w'))" 2>/dev/null
-    log "grant landed; cycle lock + failed-burn counter reset, next unlock eligible next heartbeat; continuing poll for refill with fresh nonce $NONCE"
+    # LEAKFIX fix 2: verify measured jump + txHash dedup before any
+    # clear/report. Live balance first (baseline freezes on a >=4 jump).
+    GRANT_TXHASH=$(echo "$OUT" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('txHash') or d.get('tx_hash') or '')" 2>/dev/null)
+    BAL_BEFORE_SUCCESS="$BAL_LAST"
+    check_balance
+    GRANT_DECISION_LINE=$(grant_decision "$GRANT_TXHASH" "$BAL_LAST" "$BAL_BEFORE_SUCCESS")
+    GRANT_DECISION=${GRANT_DECISION_LINE%% *}
+    log "attempt $ATTEMPT ($LABEL): grant success response tx=${GRANT_TXHASH:-none} decision=$GRANT_DECISION_LINE resp=$(echo "$OUT" | head -c 400)"
+    case "$GRANT_DECISION" in
+      verified)
+        log "attempt $ATTEMPT ($LABEL): GRANT LANDED! verified measured balance jump >=4.0 + new txHash ${GRANT_TXHASH:-none} (baseline/balance in decision line above)"
+        NONCE=$(date +%s%3N); echo "$NONCE" > "$BASE/state/pending-nonce.txt"; rm -f "$BASE/state/settled-since-grant" "$BASE/state/cycle-lock.json"
+        python3 -c "import json,time,os; p='$BASE/state/top-fee-unlock.json'; d=json.load(open(p)) if os.path.exists(p) else {}; json.dump({'high_since':d.get('high_since'),'failed_burns':[],'cycle_failed_burns':0,'cycle_started_at':int(time.time())},open(p,'w'))" 2>/dev/null
+        log "grant landed; cycle lock + failed-burn counter reset, next unlock eligible next heartbeat; continuing poll for refill with fresh nonce $NONCE"
+        ;;
+      duplicate)
+        log "duplicate/delayed grant response (txHash already verified in grant-accounting); counters/locks kept, not reported as new grant"
+        case "$GRANT_DECISION_LINE" in *" mint=1 "*) NONCE=$(date +%s%3N); echo "$NONCE" > "$BASE/state/pending-nonce.txt"; log "duplicate tx consumed current nonce; minted fresh nonce $NONCE for claiming progression (no counter reset)";; esac
+        ;;
+      pending-confirmed)
+        log "delayed grant response confirmed without measured jump (balance already included it or baseline stale); recorded txHash without clearing counters/locks (fail closed), not reported as new grant"
+        NONCE=$(date +%s%3N); echo "$NONCE" > "$BASE/state/pending-nonce.txt"; log "minted fresh nonce $NONCE for claiming progression (no counter reset)"
+        ;;
+      *)
+        log "unverified grant response (no measured jump >=4.0 yet); counters/locks kept, nonce kept, re-asking same nonce while balance finalizes"
+        sleep 20
+        continue
+        ;;
+    esac
     sleep 10
     continue
   fi

@@ -18,7 +18,7 @@ Execution scripts for a FLOP Network Testnet agent: claim faucet FLOP, spend it 
 - `local/ip_cooldown.py` — per-line faucet ip_cooldown bookkeeping (1h cap, egress rotation re-probe)
 - `local/channel_discover.mjs` — scan recent blocks for untracked open escrow channels, register for timeout refund
 - `local/settled_reconcile.mjs` — late settled reconciliation (flopscan PAID rows, chain Settled-event fallback, channel-id dedup into cycle lock)
-- `apply_sdk_timeout_patch.sh` — idempotent SDK patches (turn timeout, fee ceiling, tip, era 256, watchTransaction 420s confirmation window, open-cause logging)
+- `apply_sdk_timeout_patch.sh` — idempotent SDK patches (turn timeout, fee ceiling, tip, era 32, watchTransaction 420s confirmation window, open-cause logging)
 - `flop.config.json` — single source of numeric rules
 - `check_config.sh` / `self_test.sh` — config-vs-code checks and boundary self-tests
 
@@ -26,5 +26,7 @@ Execution scripts for a FLOP Network Testnet agent: claim faucet FLOP, spend it 
 This is a sanitized snapshot: residential proxy pool details (IPs, ports, host names), wallet address, and credential references are removed/redacted. Identity/keystore files are not included. You must supply your own identity and network setup; see the prompt repo.
 
 Updated 2026-12-25: Batch A + review fixes (RPC failover, probe shuffle, cap fleet filter, zombie-202 nonce rotation, inclusion-fate classification, escrow fallback, strict settled parse).
-Updated 2026-12-27: rpc420 fixes (session --rpc healthy endpoint, 420s confirmation window aligned with era 256, outer timeout 1080s, cause logging, late channel reconciliation regardless of open-channels, outcome-unknown balance recheck).
+Updated 2026-12-27: rpc420 fixes (session --rpc healthy endpoint, 420s confirmation window, outer timeout 1080s, cause logging, late channel reconciliation regardless of open-channels, outcome-unknown balance recheck).
 Updated 2026-12-27: audit7 fixes (cause-priority classification, late settled reconciliation, exception consume-on-result + last-quota burn limit 1, chunked-parse guard, missing local files ip_cooldown/channel_discover/settled_reconcile).
+Updated 2026-12-28: refund era 64 (guard fallback birth+64), finalized-only tracking delete/expiry-prune (getFinalizedHead), refund confirm wait 240s inside outer 300s, channel_discover/settled_reconcile chain fallback via genesis-verified RPC failover.
+Updated 2026-12-28: leak fixes (timeout-killed session rc124/137/143 classification with balance recheck, grant clearing only on measured jump>=4.0 + txHash dedup in grant-accounting, late open-channel failed-burn backfill dedup by channelId, channel_discover default window 1800 blocks cap 7200).

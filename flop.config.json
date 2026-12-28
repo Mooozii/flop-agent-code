@@ -40,7 +40,7 @@
     "parallelWhileMultiturn": 1,
     "mode": "unlock-only"
   },
-  "updated": "2026-12-27",
+  "updated": "2026-12-28",
   "version": 2,
   "voucher": {
     "gnCoefficient": 2e-08,
@@ -120,9 +120,13 @@
       0.1
     ],
     "eraBlocks": 64,
-    "unresolvedGuard": "finalized>deathBlock and chainNonce==recorded, or nonce advanced",
+    "unresolvedGuard": "finalized>deathBlock(birth+64) and chainNonce==recorded, or nonce advanced; in-block-unfinalized result stays unresolved",
     "unlockHoldWhileRefundTracked": false,
-    "effectiveTipFile": "state/effective-tip.json"
+    "effectiveTipFile": "state/effective-tip.json",
+    "confirmWaitSecs": 240,
+    "outerTimeoutSecs": 300,
+    "finalizedOnlyTrackingDelete": true,
+    "expiryPruneBasis": "getFinalizedHead() + channels.at(finalizedHash)"
   },
   "supplement20261225": {
     "grantVsRefund": "daily grant detection delta>=4.0 (grant5/refill>=10); refund-sized jump 0.5-4.0 does not clear pending nonce/cycle lock; poll GRANT LANDED authoritative, resets cycle+failed-burn counter",
@@ -162,7 +166,7 @@
         "wss://flop-testnet-rpc.rubynodes.io"
       ],
       "genesis": "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800",
-      "helper": "local/rpc_failover.mjs genesis-verified per endpoint, 12s timeout; wired fee_check/channel_timeout/multiturn; local signing only",
+      "helper": "local/rpc_failover.mjs genesis-verified per endpoint, 12s timeout; wired fee_check/channel_timeout/multiturn/channel_discover/settled_reconcile chain fallback; local signing only",
       "liveTest20261225": "all 3 connect, genesis match; heads 1971287/1971300/1971308, latency 3.8s/5.6s/11.5s"
     },
     "spreadLeaders": "miner_probe shuffles same-tier head only (FIX6: head_n>=2 shuffle head_n; <2 same (recent,reliable) band sr-0.05); fallback not shuffled; FLOP_PROBE_SEED deterministic; info-proof genesis+account_id verified",
@@ -244,5 +248,15 @@
     "txSignerPatch": "signAndSend reads FLOP_TIP_PLANCK+FLOP_ERA_BLOCKS(default32)",
     "spendEra": "64n stock",
     "tipDefaultNoEvidence": "mult>=70 -> 0.10"
+  },
+  "leakFix20261228": {
+    "date": "2026-12-28",
+    "timeoutKilledSession": "classify reads session-$idx.rc; rc 124/137/143 + no settled evidence never falls through to no-channel/zero-fee rotation: live balance drop>=0.5 vs pre-open (or unreadable) = opened-unsettled failed-burn + channel_discover 1800 + STOP_SPEND=1; drop<0.5 = no burn/cooldown, STOP_SPEND wait reconcile; settled evidence = normal settled path, no double-count",
+    "grantClearing": "top-fee-unlock/cycle-lock/settled-since-grant clear and GRANT LANDED report ONLY on measured balance jump>=4.0 vs recorded baseline (state/grant-accounting.json) + txHash not already verified; duplicate/delayed HTTP200 keeps counters/locks, no new-grant report; pending tx re-asked same nonce, after >=3 sightings or >=90s without jump recorded verified-without-clearing and fresh nonce minted for claiming progression (fail closed on counters); daily jump>=4.0 remains sole basis there, records/dedups fresh txHash, same jump already cleared by poll since prev closing does not clear twice (jump>=14 may be a second grant)",
+    "grantBaseline": "poll check_balance ratchets baseline on drops and <4.0 increases, freezes on >=4.0 jump until verified; daily resets baseline to measured closing balance each heartbeat",
+    "lateOpenBurn": "next heartbeat PREV_BAL-BAL_AFTER>0.3 + settled_reconcile always runs (added=N result line) + channel_discover new untracked open: no new settled => exactly 1 failed-burn per channelId, persistent dedup state/late-open-burns.json (accounted/pendingCandidates/records); incomplete scan defers with pending candidates; burn already recorded at/after openedAtMs matched one-to-one, no double-count; new settled accumulated => no burn",
+    "channelDiscoverWindowBlocks": 1800,
+    "channelDiscoverWindowCapBlocks": 7200,
+    "channelDiscoverOuterTimeoutSecs": 300
   }
 }

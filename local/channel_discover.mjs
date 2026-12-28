@@ -12,12 +12,13 @@
 // path emits ChannelOpened + OfferAccepted, no ForceOpenRequested —
 // missed 2026-12-10 m54 channel 0x9d5f…b5), verify each channel is still
 // open/pendingAck in storage, and append missing ids to the track file.
-// No keystore, no signing, no transactions. Window 600 blocks (~10 min
-// at 1s blocks; drop is detected next heartbeat, ~300 blocks after open) —
-// a 3000-block scan would not fit the 5-min heartbeat alongside claims.
+// No keystore, no signing, no transactions. Window 1800 blocks default
+// (leak fix 2026-12-28: 600 missed opens when a heartbeat was killed /
+// delayed >10min; cap stays 7200). ~30-57min at 1-1.9s blocks; drop is
+// detected next heartbeat, so the wider window covers a missed cycle.
 //
 // Usage: node channel_discover.mjs [windowBlocks]
-import { ApiPromise, WsProvider } from '@polkadot/api';
+import { connectApi } from './rpc_failover.mjs'; // genesis-verified primary/backup failover
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,11 +26,11 @@ import { fileURLToPath } from 'node:url';
 const BASE = join(dirname(fileURLToPath(import.meta.url)), '..');
 const ADDR = JSON.parse(readFileSync(join(BASE, 'identity.json'), 'utf8')).address;
 const TRACK_FILE = join(BASE, 'state', 'open-channels.txt');
-const WINDOW = Math.min(Math.max(parseInt(process.argv[2] || '600', 10) || 600, 100), 7200);
+const WINDOW = Math.min(Math.max(parseInt(process.argv[2] || '1800', 10) || 1800, 100), 7200); // leakfix: default 1800, cap 7200 unchanged
 
-const provider = new WsProvider('wss://testnet.flop.network', 1000, {}, 30000);
-const api = await ApiPromise.create({ provider, noInitWarn: true });
-await api.isReady;
+const _conn = await connectApi({ onSkip: (ep, e) => console.error(`rpc skip ${ep}: ${String(e && e.message || e).slice(0, 120)}`) });
+const api = _conn.api;
+console.error(`rpc endpoint ${_conn.endpoint} genesis-verified head ${_conn.head}`);
 
 try {
   const head = (await api.rpc.chain.getHeader()).number.toNumber();
@@ -73,6 +74,7 @@ try {
     ? new Set(readFileSync(TRACK_FILE, 'utf8').split('\n').map((s) => s.trim()).filter(Boolean))
     : new Set();
   let added = 0;
+  const newlyTracked = [];
   for (const [channelId, info] of found) {
     if (tracked.has(channelId)) continue;
     const chOpt = await api.query.computeChannel.channels(channelId);
@@ -87,12 +89,25 @@ try {
       console.log(`discover: ${channelId} state=${JSON.stringify(s)}; not tracking`);
       continue;
     }
+    // Leak fix 2026-12-28: openedAtMs from the block timestamp pallet so
+    // daily_run can tell a burn already recorded for THIS channel (burn
+    // ts after open) from an earlier capacity burn in the same run, and
+    // dedup the late failed-burn by channelId exactly once.
+    let openedAtMs = null;
+    try {
+      const bh = await api.rpc.chain.getBlockHash(info.block);
+      const ts = await api.query.timestamp.now.at(bh);
+      openedAtMs = Number(ts.toString());
+      if (!Number.isFinite(openedAtMs) || openedAtMs <= 0) openedAtMs = null;
+    } catch (_) { openedAtMs = null; }
     tracked.add(channelId);
     added++;
-    console.log(`discover: tracking untracked channel ${channelId} miner=${info.miner} escrow=${info.escrow} openedBlock=${info.block} state=${'open' in s ? 'open' : 'pendingAck'}`);
+    newlyTracked.push(channelId);
+    console.log(`discover: tracking untracked channel ${channelId} miner=${info.miner} escrow=${info.escrow} openedBlock=${info.block} openedAtMs=${openedAtMs ?? 'unknown'} state=${'open' in s ? 'open' : 'pendingAck'}`);
   }
   if (added > 0) writeFileSync(TRACK_FILE, [...tracked].join('\n') + '\n');
   console.log(`discover done: ${found.size} own channel-open events in window, ${added} newly tracked, head=${head}`);
+  console.log(`discover_result newly_tracked_ids=${newlyTracked.length ? newlyTracked.join(',') : '-'} window=${WINDOW}`);
 } finally {
   await api.disconnect();
 }

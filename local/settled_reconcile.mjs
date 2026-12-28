@@ -3,8 +3,11 @@
 // AND cooperatively settled between heartbeats, the balance drops >0.3
 // but channel_discover only finds still-Open channels, so cycle-lock /
 // settled-since-grant never got written and Section 5 would pay for a
-// second unlock. daily_run.sh calls this inside the drop>0.3 branch when
-// settled-since-grant is absent: find PAID settled channels from the
+// second unlock. daily_run.sh calls this inside the drop>0.3 branch
+// (leak fix 2026-12-28: always, not only when settled-since-grant is
+// absent, so the late-burn decision knows whether NEW settled
+// accumulated; channel-id dedup makes re-running safe): find PAID
+// settled channels from the
 // last 20 minutes, accumulate minerPaid into state/cycle-lock.json
 // (touch settled-since-grant at >=0.425), deduped by channel id
 // (reconciledChannelIds in cycle-lock.json; the normal settle path in
@@ -76,10 +79,10 @@ async function fromFlopscan() {
 }
 
 async function fromChain() {
-  const { ApiPromise, WsProvider } = await import('@polkadot/api');
-  const provider = new WsProvider('wss://testnet.flop.network', 1000, {}, 30000);
-  const api = await ApiPromise.create({ provider, noInitWarn: true });
-  await api.isReady;
+  const { connectApi } = await import('./rpc_failover.mjs'); // genesis-verified primary/backup failover
+  const _conn = await connectApi({ onSkip: (ep, e) => console.log(`rpc skip ${ep}: ${String(e && e.message || e).slice(0, 120)}`) });
+  const api = _conn.api;
+  console.log(`late settled reconcile: chain fallback rpc endpoint ${_conn.endpoint} genesis-verified head ${_conn.head}`);
   try {
     const head = (await api.rpc.chain.getHeader()).number.toNumber();
     // ~1.9s/block measured 2026-12-27; 1500 blocks covers 20min with margin.
@@ -156,6 +159,7 @@ for (const s of found) {
 }
 if (added === 0) {
   console.log(`late settled reconcile: no new PAID settled channel within ${WINDOW_MIN}min via ${source} (cumulative ${cum.toFixed(4)}, need ${NEED})`);
+  console.log(`settled_reconcile_result added=0 cumulative=${cum.toFixed(4)} source=${source}`);
   process.exit(0);
 }
 const out = {
@@ -173,4 +177,5 @@ if (cum >= NEED) {
   utimesSync(FLAG_FILE, t, t);
 }
 console.log(`late settled reconcile: cumulative minerPaid ${cum.toFixed(4)} (need ${NEED}); ${cum >= NEED ? 'settled-since-grant set, refill unlocked, no duplicate unlock spend' : 'not yet unlocked, may spend again'}`);
+console.log(`settled_reconcile_result added=${added} cumulative=${cum.toFixed(4)} source=${source}`);
 process.exit(0);

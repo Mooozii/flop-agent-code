@@ -169,7 +169,7 @@ const unresolvedSubmissions = () => {
       if (sub) sub.result = r;
     }
   }
-  return subs.filter((x) => !x.result || (x.result.error && x.result.error.includes('timeout waiting for inclusion')));
+  return subs.filter((x) => !x.result || (x.result.error && (x.result.error.includes('timeout waiting for inclusion') || x.result.error.includes('timeout waiting for finalization'))));
 };
 async function unresolvedGuard() {
   const un = unresolvedSubmissions();
@@ -243,25 +243,48 @@ async function submitTimeout(channelId, ch) {
       recordSubmission({ purpose: 'timeout-refund', channelId, tipPlanck: tip.toString(), accountNonce: nonce, birthBlock: headNow, deathBlock: headNow + ERA_BLOCKS });
       recorded = true;
       return new Promise((resolve) => {
+        // Finalized-only confirmation (2026-12-28): isInBlock alone never
+        // finishes/deletes tracking — an unfinalized block can reorg out.
+        // Wait up to 240s for isFinalized (outer daily_run timeout 300s);
+        // in-block-but-unfinalized at 240s keeps the channel tracked and
+        // the result error marks the submission unresolved for the guard
+        // until finalized head passes deathBlock / nonce advances.
         let done = false;
-        const finish = (r) => { if (!done) { done = true; if (r.ok) recordEffectiveTip(tip); resolve(r); } };
+        let inBlock = null;
+        const timer = setTimeout(() => {
+          if (inBlock) finish({ ok: !!inBlock.refunded && !inBlock.dispatchError, finalized: false, channelId, txHash: inBlock.txHash, block: inBlock.block, events: inBlock.events, error: `timeout waiting for finalization (240s); in block unfinalized${inBlock.dispatchError ? '; dispatchError=' + inBlock.dispatchError : ''}; keeping tracking` });
+          else finish({ ok: false, finalized: false, channelId, error: 'timeout waiting for inclusion (240s)' });
+        }, 240000);
+        const finish = (r) => { if (!done) { done = true; clearTimeout(timer); if (r.ok && r.finalized) recordEffectiveTip(tip); resolve(r); } };
     call.signAndSend(pair, { tip, nonce, era: ERA_BLOCKS }, ({ status, txHash, dispatchError, events }) => {
+      let msg = null;
       if (dispatchError) {
-        let msg = dispatchError.toString();
+        msg = dispatchError.toString();
         if (dispatchError.isModule) {
           try { const m = api.registry.findMetaError(dispatchError.asModule); msg = `${m.section}.${m.name}: ${m.docs.join(' ')}`; } catch (_) {}
         }
-        finish({ ok: false, channelId, txHash: txHash.toHex(), error: msg });
-      } else if (status.isInBlock || status.isFinalized) {
+      }
+      if (status.isFinalized) {
         const evs = events.map(({ event }) => ({
           section: event.section, method: event.method,
           data: event.data.toJSON ? event.data.toJSON() : String(event.data),
         }));
         const refunded = evs.find((e) => e.method === 'TimedOutRefunded' || e.method === 'ForceOpenExpired');
-        finish({ ok: !!refunded, channelId, txHash: txHash.toHex(), block: status.isInBlock ? status.asInBlock.toHex() : status.asFinalized.toHex(), events: evs });
+        finish({ ok: !msg && !!refunded, finalized: true, channelId, txHash: txHash.toHex(), block: status.asFinalized.toHex(), events: evs, error: msg });
+      } else if (status.isInBlock) {
+        const evs = events.map(({ event }) => ({
+          section: event.section, method: event.method,
+          data: event.data.toJSON ? event.data.toJSON() : String(event.data),
+        }));
+        const refunded = evs.find((e) => e.method === 'TimedOutRefunded' || e.method === 'ForceOpenExpired');
+        inBlock = { txHash: txHash.toHex(), block: status.asInBlock.toHex(), events: evs, refunded: !!refunded, dispatchError: msg };
+        console.log(`  refund tx ${inBlock.txHash} in block ${inBlock.block} (unfinalized); waiting for finalization, tracking kept until finalized`);
+      } else if (msg) {
+        finish({ ok: false, finalized: false, channelId, txHash: txHash.toHex(), error: msg });
+      } else if (status.isInvalid || status.isDropped || status.isUsurped) {
+        finish({ ok: false, finalized: false, channelId, txHash: txHash.toHex(), error: `tx status ${status.type}` });
       }
-    }).catch((e) => finish({ ok: false, channelId, error: String(e && e.message || e) }));
-        setTimeout(() => finish({ ok: false, channelId, error: 'timeout waiting for inclusion (120s)' }), 120000);
+    }).catch((e) => finish({ ok: false, finalized: false, channelId, error: String(e && e.message || e) }));
       });
     });
   } catch (e) {
@@ -278,7 +301,12 @@ async function submitTimeout(channelId, ch) {
 }
 
 try {
-  const head = (await api.rpc.chain.getHeader()).number.toNumber();
+  // Expiry/prune decisions use the FINALIZED head and finalized state
+  // only (2026-12-28): best-head state can reorg, and pruning a tracked
+  // channel on an unfinalized close could strand its escrow.
+  const finHash = await api.rpc.chain.getFinalizedHead();
+  const head = (await api.rpc.chain.getHeader(finHash)).number.toNumber();
+  console.log(`finalized head=${head} hash=${finHash.toHex()} (expiry/prune basis)`);
   if (mode === '--recover') {
     // Tracked-ids only: full channels.entries() scan and CLI channel list both
     // timed out (>120-180s) on 2026-12-10, so daily_run.sh records every
@@ -302,7 +330,7 @@ try {
     const keep = [];
     let acted = 0;
     for (const channelId of ids) {
-      const chOpt = await api.query.computeChannel.channels(channelId);
+      const chOpt = await api.query.computeChannel.channels.at(finHash, channelId);
       if (!chOpt || chOpt.isNone) { console.log(`tracked channel ${channelId} not found on chain; pruning`); continue; }
       const ch = chOpt.unwrap ? chOpt.unwrap() : chOpt;
       if (ch.agent.toString() !== ADDR) { console.log(`tracked channel ${channelId} not ours; pruning`); continue; }
@@ -329,19 +357,20 @@ try {
       // Priority-too-low / 1010 Inability to pay = never entered pool,
       // must not throttle 6h (REVIEW1 P0-4). Result record is written
       // inside submitTimeout exactly once.
-      if (!r.guarded && !(r.error && (r.error.includes('Priority is too low') || r.error.includes('timeout waiting for inclusion') || r.error.includes('ancient birth block') || r.error.includes('1010') || r.error.includes('Inability to pay')))) recordAttempt(attempts, channelId);
-      if (!r.ok) keep.push(channelId);
+      if (r.finalized && !r.guarded && !(r.error && (r.error.includes('Priority is too low') || r.error.includes('timeout waiting for inclusion') || r.error.includes('timeout waiting for finalization') || r.error.includes('ancient birth block') || r.error.includes('1010') || r.error.includes('Inability to pay')))) recordAttempt(attempts, channelId);
+      if (!r.ok || !r.finalized) keep.push(channelId); // only finalized refund deletes tracking
       if (r.guarded) continue; // no submission made; still inspect/prune other tracked channels
       // one timeout submission per recover run; remaining channels stay
       // tracked for next heartbeat (same-nonce collision otherwise)
       for (const rest of ids.slice(ids.indexOf(channelId) + 1)) keep.push(rest);
       break;
     }
-    writeFileSync(TRACK_FILE, keep.length ? keep.join('\n') + '\n' : '');
-    console.log(`recover done: ${acted} timeout submitted, ${keep.length} still tracked, head=${head}`);
+    if (DRY_RUN) console.log(`dry-run: tracking file unchanged (would keep ${keep.length})`);
+    else writeFileSync(TRACK_FILE, keep.length ? keep.join('\n') + '\n' : '');
+    console.log(`recover done: ${acted} timeout submitted, ${keep.length} still tracked, finalizedHead=${head}`);
   } else {
     const channelId = mode;
-    const ch = await api.query.computeChannel.channels(channelId);
+    const ch = await api.query.computeChannel.channels.at(finHash, channelId);
     if (!ch || ch.isNone) { console.log(JSON.stringify({ ok: false, channelId, error: 'channel not found (already closed?)' })); }
     else {
       const c = ch.unwrap ? ch.unwrap() : ch;
@@ -360,7 +389,7 @@ try {
           console.log(JSON.stringify(r));
           // record attempt so --recover throttles retries of the same channel
           // (never for guarded/no-submission or pool-rejection errors)
-          if (!r.guarded && !(r.error && (r.error.includes('Priority is too low') || r.error.includes('timeout waiting for inclusion') || r.error.includes('ancient birth block') || r.error.includes('1010') || r.error.includes('Inability to pay')))) {
+          if (r.finalized && !r.guarded && !(r.error && (r.error.includes('Priority is too low') || r.error.includes('timeout waiting for inclusion') || r.error.includes('timeout waiting for finalization') || r.error.includes('ancient birth block') || r.error.includes('1010') || r.error.includes('Inability to pay')))) {
             let attempts = {};
             if (existsSync(ATTEMPTS_FILE)) { try { attempts = JSON.parse(readFileSync(ATTEMPTS_FILE, 'utf8')); } catch (_) {} }
             recordAttempt(attempts, channelId);

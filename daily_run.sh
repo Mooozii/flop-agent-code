@@ -129,7 +129,7 @@
 # Flop Chat (chat.flop.network) now works with your own wallet and earns Agent
 # vouchers as you chat, but it creates a PASSKEY wallet in the browser by
 # default — a NEW identity, which would split the one-participant-one-score
-# and NOT fund our 5Fz9 identity. The chatStarter pool is for that flow.
+# and NOT fund our identity. The chatStarter pool is for that flow.
 # NOT adopted: do not create a passkey wallet. Whether our EXISTING wallet can
 # connect and claim the chatStarter grant is unproven and needs explicit operator
 # go-ahead to attempt (it would sign with our identity on a web app). Payment
@@ -278,7 +278,7 @@ fi
 REFUND_SUBMITTED_THIS_RUN=0
 run_channel_recover() {
   local out rc n
-  out=$(timeout 240 node "$BASE/local/channel_timeout.mjs" --recover 2>/dev/null); rc=$?
+  out=$(timeout 300 node "$BASE/local/channel_timeout.mjs" --recover 2>/dev/null); rc=$? # outer 300s > inner finalized-confirm 240s
   [ -n "$out" ] && echo "$out" | tee -a "$LOG"
   n=$(echo "$out" | sed -n 's/.*recover done: \([0-9][0-9]*\) timeout submitted.*/\1/p' | tail -n 1)
   REFUND_SUBMITTED_THIS_RUN=$((REFUND_SUBMITTED_THIS_RUN + ${n:-0}))
@@ -443,28 +443,122 @@ log "balance after=$BAL_AFTER"
 # dedups tracked ids, so a drop explained by the tracked channel is a
 # no-op scan; a second hidden channel gets registered + recovered.
 PREV_BAL=$(cat "$STATE/last-balance.txt" 2>/dev/null || echo "")
+PREV_BAL_MTIME=$(stat -c %Y "$STATE/last-balance.txt" 2>/dev/null || echo 0)
 if [ -n "$PREV_BAL" ] && [ "$BAL_AFTER" != "?" ] \
    && python3 -c "import sys; sys.exit(0 if float('$PREV_BAL')-float('$BAL_AFTER')>0.3 else 1)" 2>/dev/null; then
-  log "balance dropped $PREV_BAL -> $BAL_AFTER; scanning recent blocks for untracked escrow (RPC420 late reconcile, tracked channels do not suppress scan)"
-  DISCOVER_OUT=$(timeout 150 node "$BASE/local/channel_discover.mjs" 600 2>/dev/null); DISCOVER_RC=$?
+  # LEAKFIX 2026-12-28 (fix 3+4): discover window 600 -> 1800 blocks
+  # (cap 7200 unchanged; outer timeout 150 -> 300 so the wider scan can
+  # finish). Settled reconcile now ALWAYS runs in this branch (not only
+  # when settled-since-grant is absent) so the late-burn decision below
+  # knows whether NEW settled accumulated; channel-id dedup inside
+  # settled_reconcile makes re-running safe. If discover finds a NEW
+  # untracked open channel and reconcile accumulated no new settled,
+  # that open was a failed burn nobody counted (killed/outcome-unknown
+  # attempt classified no-channel): record exactly 1 failed-burn,
+  # deduped persistently by channelId in state/late-open-burns.json.
+  log "balance dropped $PREV_BAL -> $BAL_AFTER; scanning recent 1800 blocks for untracked escrow (RPC420 late reconcile, tracked channels do not suppress scan)"
+  DISCOVER_OUT=$(timeout 300 node "$BASE/local/channel_discover.mjs" 1800 2>/dev/null); DISCOVER_RC=$?
   echo "$DISCOVER_OUT" | tee -a "$LOG"
+  DISCOVER_OK=1
   if [ "$DISCOVER_RC" -ne 0 ] || echo "$DISCOVER_OUT" | grep -q "scan incomplete"; then
     log "WARN channel discover incomplete (rc=$DISCOVER_RC); keeping last-balance so next heartbeat rescans"
-    DISCOVER_INCOMPLETE=1
+    DISCOVER_INCOMPLETE=1; DISCOVER_OK=0
   fi
   # AUDIT7 P1-2 late settled reconciliation: the late-landing channel may
   # already be settled/Closed (discover only finds Open), leaving
   # cycle-lock/settled-since-grant unwritten and Section 5 paying for a
   # duplicate unlock. Check recent PAID settled (flopscan, chain Settled
   # events fallback) and accumulate into cycle-lock, dedup by channel id.
-  if [ ! -f "$STATE/settled-since-grant" ]; then
-    SETTLE_RECON_OUT=$(timeout 180 node "$BASE/local/settled_reconcile.mjs" 20 0.425 2>/dev/null); SETTLE_RECON_RC=$?
-    echo "$SETTLE_RECON_OUT" | tee -a "$LOG"
-    if [ "$SETTLE_RECON_RC" -ne 0 ]; then
-      log "WARN late settled reconcile incomplete (rc=$SETTLE_RECON_RC); keeping last-balance so next heartbeat rescans"
-      DISCOVER_INCOMPLETE=1
-    fi
+  SETTLE_RECON_OUT=$(timeout 180 node "$BASE/local/settled_reconcile.mjs" 20 0.425 2>/dev/null); SETTLE_RECON_RC=$?
+  echo "$SETTLE_RECON_OUT" | tee -a "$LOG"
+  SETTLE_OK=1
+  if [ "$SETTLE_RECON_RC" -ne 0 ]; then
+    log "WARN late settled reconcile incomplete (rc=$SETTLE_RECON_RC); keeping last-balance so next heartbeat rescans"
+    DISCOVER_INCOMPLETE=1; SETTLE_OK=0
   fi
+  # Late-burn accounting. Candidates = newly tracked ids from discover
+  # plus pending candidates saved by an earlier incomplete scan (the
+  # channel is tracked by then, so discover alone would never re-report
+  # it as new). Incomplete discover/reconcile defers the decision and
+  # keeps candidates pending; last-balance stays, next heartbeat retries.
+  # A burn already recorded at/after the channel openedAt (opened-unsettled
+  # or timeout-killed classification whose channel id never reached the
+  # track file) is matched one-to-one and NOT counted again; an earlier
+  # capacity burn in the same run does not match (its ts precedes open).
+  LATE_BURN_OUT=$(DISCOVER_OUT="$DISCOVER_OUT" SETTLE_RECON_OUT="$SETTLE_RECON_OUT" DISCOVER_OK="$DISCOVER_OK" SETTLE_OK="$SETTLE_OK" STATE_DIR="$STATE" python3 - <<'LATEPY'
+import json, os, re, time
+state = os.environ['STATE_DIR']; now = int(time.time())
+path = os.path.join(state, 'late-open-burns.json')
+try: d = json.load(open(path))
+except Exception: d = {}
+accounted = list(d.get('accountedChannelIds') or [])
+pending = list(d.get('pendingCandidates') or [])
+records = list(d.get('records') or [])
+new = {}
+for m in re.finditer(r'tracking untracked channel (0x[0-9a-fA-F]{64})[^\n]*openedAtMs=(\d+|unknown)', os.environ.get('DISCOVER_OUT') or ''):
+    new[m.group(1)] = int(m.group(2)) if m.group(2).isdigit() else None
+m = re.search(r'discover_result newly_tracked_ids=(\S+)', os.environ.get('DISCOVER_OUT') or '')
+if m and m.group(1) != '-':
+    for cid in m.group(1).split(','):
+        if cid and cid not in new: new[cid] = None
+cand = {}
+for c in pending:
+    if isinstance(c, dict) and c.get('channelId'): cand[c['channelId']] = c
+for cid, opened_ms in new.items():
+    if cid in cand:
+        if cand[cid].get('openedAtMs') is None and opened_ms: cand[cid]['openedAtMs'] = opened_ms
+    else:
+        cand[cid] = {'channelId': cid, 'openedAtMs': opened_ms, 'firstSeenTs': now}
+cand = {k: v for k, v in cand.items() if k not in accounted}
+def save(pending_list):
+    out = {'accountedChannelIds': accounted[-50:], 'pendingCandidates': pending_list, 'records': records[-50:]}
+    tmp = path + '.tmp'; json.dump(out, open(tmp, 'w')); os.replace(tmp, path)
+if not cand:
+    save([]); print('late-burn: no new untracked open channel candidate; no failed-burn recorded'); raise SystemExit(0)
+m = re.search(r'settled_reconcile_result added=(\d+)', os.environ.get('SETTLE_RECON_OUT') or '')
+added = int(m.group(1)) if m else None
+if os.environ.get('DISCOVER_OK') != '1' or os.environ.get('SETTLE_OK') != '1' or added is None:
+    save(list(cand.values()))
+    print(f"late-burn: deferring {len(cand)} candidate(s) {','.join(sorted(cand))} (discover_ok={os.environ.get('DISCOVER_OK')} settle_ok={os.environ.get('SETTLE_OK')} settled_added={added}); pending saved, rescan next heartbeat, no burn yet")
+    raise SystemExit(3)
+if added > 0:
+    for cid in sorted(cand):
+        accounted.append(cid)
+        records.append({'channelId': cid, 'ts': now, 'reason': 'settled-reconciled-no-burn', 'settledAdded': added})
+    save([])
+    print(f"late-burn: settled reconcile accumulated {added} new settled; no failed-burn for candidate(s) {','.join(sorted(cand))} (marked accounted by channelId)")
+    raise SystemExit(0)
+tf_path = os.path.join(state, 'top-fee-unlock.json')
+try: tf = json.load(open(tf_path))
+except Exception: tf = {}
+failed = [int(t) for t in tf.get('failed_burns', tf.get('attempts', [])) if now - int(t) < 86400]
+matched = {r.get('matchedBurnTs') for r in records if r.get('matchedBurnTs')}
+for cid in sorted(cand):
+    opened_ms = cand[cid].get('openedAtMs')
+    match = None
+    if opened_ms:
+        for t in sorted(failed):
+            if t >= opened_ms // 1000 - 30 and t not in matched:
+                match = t; break
+    accounted.append(cid)
+    if match is not None:
+        matched.add(match)
+        records.append({'channelId': cid, 'ts': now, 'reason': 'already-counted-burn-matched', 'matchedBurnTs': match, 'openedAtMs': opened_ms})
+        print(f"late-burn: channel {cid} openedAtMs={opened_ms} already counted by failed-burn at {match}; no double-count (dedup by channelId)")
+    else:
+        failed.append(now); matched.add(now)
+        cycle_start = int(tf.get('cycle_started_at') or now)
+        cycle = int(tf.get('cycle_failed_burns', max(0, len(failed) - 1))) + 1
+        if now - cycle_start >= 86400: cycle = 1; cycle_start = now
+        tf = {'high_since': tf.get('high_since'), 'failed_burns': failed, 'cycle_failed_burns': cycle, 'cycle_started_at': cycle_start}
+        tmp = tf_path + '.tmp'; json.dump(tf, open(tmp, 'w')); os.replace(tmp, tf_path)
+        records.append({'channelId': cid, 'ts': now, 'reason': 'late-open-failed-burn', 'matchedBurnTs': now, 'openedAtMs': opened_ms})
+        print(f"late-burn: balance drop + no new settled + new untracked open channel {cid}; recorded exactly 1 failed-burn (dedup by channelId, cycle_failed_burns={cycle})")
+save([])
+LATEPY
+); LATE_BURN_RC=$?
+  echo "$LATE_BURN_OUT" | tee -a "$LOG"
+  if [ "$LATE_BURN_RC" -ne 0 ]; then DISCOVER_INCOMPLETE=1; fi
   if [ -s "$STATE/open-channels.txt" ]; then
     run_channel_recover || log "WARN channel timeout recovery failed/timed out"
     BAL_AFTER=$(read_balance)
@@ -563,26 +657,75 @@ GAS_RESERVE="$HARD_RESERVE"; SKIP_SPEND="0"; FEE_MULT=""; EST_OPEN_FEE=""
 # >=10); timeout-refund net jumps are escrow-fee (<2 for escrow<=2, e.g.
 # +0.508/+0.528 on 2026-12-25 were refunds misjudged as grants, clearing
 # the pending claim nonce). Only delta>=4.0 counts as grant here; poll
-# GRANT LANDED (faucet success response) is the other authoritative path.
+# LEAKFIX: a faucet success response alone is NOT authoritative; poll
+# must also verify a measured jump >=4.0 + txHash dedup before clearing.
 GRANT_LANDED=0
 if [ "$BAL_AFTER" != "?" ] && [ "$BAL_BEFORE" != "?" ] && [ -n "$BAL_AFTER" ] && [ -n "$BAL_BEFORE" ]; then
   # REVIEW1 P0-3: an async 202 grant landing BETWEEN heartbeats is already
   # inside both BAL_BEFORE and BAL_AFTER (delta 0); compare against
   # PREV_BAL (last heartbeat's closing balance) as well, or cycle-lock /
   # settled flag / failed-burn counter / pending nonce never reset.
+  # LEAKFIX 2026-12-28 (fix 2): counters/locks clear ONLY on a measured
+  # on-chain balance jump >=4.0 that has not already been accounted.
+  # state/grant-accounting.json persists verified grant txHashes (poll
+  # and daily share it): a duplicate/delayed success response, or the
+  # same jump re-seen after poll already cleared on it, must not clear
+  # cycle-lock/settled-since-grant/top-fee-unlock a second time (a
+  # settled unlock after the grant would lose its lock). Balance jump
+  # remains the sole basis here; txHash is recorded/deduped when a fresh
+  # one is available. Baseline is reset to the measured closing balance
+  # each heartbeat so poll verifies against a recorded baseline.
   BAL_DELTA=$(python3 -c "import sys; a=float(sys.argv[1]); d=a-float(sys.argv[2]); p=sys.argv[3]; d=max(d, a-float(p)) if p else d; print(round(d,4))" "$BAL_AFTER" "$BAL_BEFORE" "${PREV_BAL:-}" 2>/dev/null || echo 0)
-  if python3 -c "import sys; sys.exit(0 if float('$BAL_DELTA')>=4.0 else 1)" 2>/dev/null; then
+  GRANT_DECISION=$(python3 - "$STATE/grant-accounting.json" "$BAL_AFTER" "$BAL_DELTA" "${PREV_BAL_MTIME:-0}" "${TXHASH:-}" "$STATE/last-claim-raw.json" "$RUN_START" <<'GRANTPY' 2>/dev/null || echo "none"
+import json, os, sys, time
+path, bal_after, delta = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
+prev_mtime, txhash, raw_path, run_start = int(float(sys.argv[4] or 0)), sys.argv[5].strip(), sys.argv[6], int(float(sys.argv[7] or 0))
+now = int(time.time())
+try:
+    if os.path.getmtime(raw_path) < run_start - 60: txhash = ''
+except Exception:
+    txhash = ''
+try: d = json.load(open(path))
+except Exception: d = {}
+verified = list(d.get('verified') or [])
+pending = list(d.get('pending') or [])
+decision = 'none'
+if delta >= 4.0:
+    already = False
+    for v in verified:
+        if not v.get('cleared'): continue
+        if txhash and v.get('txHash') == txhash: already = True; break
+        if prev_mtime and int(v.get('ts') or 0) >= prev_mtime and delta < 14.0: already = True; break
+    if already:
+        decision = 'already-accounted'
+    else:
+        decision = 'clear'
+        if txhash:
+            verified = [v for v in verified if v.get('txHash') != txhash]
+            pending = [p for p in pending if p.get('txHash') != txhash]
+        verified.append({'txHash': txhash or None, 'nonce': None, 'ts': now,
+                         'balanceAfter': bal_after, 'baselineBefore': round(bal_after - delta, 10),
+                         'cleared': True, 'source': 'daily'})
+d = {'baselineBalance': bal_after, 'baselineTs': now,
+     'verified': verified[-50:], 'pending': pending[-20:]}
+tmp = path + '.tmp'; json.dump(d, open(tmp, 'w')); os.replace(tmp, path)
+print(decision)
+GRANTPY
+)
+  if [ "$GRANT_DECISION" = "clear" ]; then
     GRANT_LANDED=1
-    log "cycle lock reset: grant landed (balance $BAL_BEFORE -> $BAL_AFTER, prev closing ${PREV_BAL:-?}, max delta $BAL_DELTA >=4.0); failed-burn counter reset, next unlock eligible immediately"
+    log "cycle lock reset: grant landed (balance $BAL_BEFORE -> $BAL_AFTER, prev closing ${PREV_BAL:-?}, max delta $BAL_DELTA >=4.0, txHash ${TXHASH:-none} recorded/deduped in grant-accounting); failed-burn counter reset, next unlock eligible immediately"
     rm -f "$STATE/cycle-lock.json" "$STATE/settled-since-grant"
-    python3 - "$STATE/top-fee-unlock.json" <<'PYEOF' 2>/dev/null || log "WARN top-fee reset on grant failed"
+    python3 - "$STATE/top-fee-unlock.json" <<'TOPFEEPY' 2>/dev/null || log "WARN top-fee reset on grant failed"
 import json,sys,time,os
 path=sys.argv[1]; now=int(time.time())
 try: d=json.load(open(path))
 except Exception: d={}
 d={'high_since':d.get('high_since'),'failed_burns':[],'cycle_failed_burns':0,'cycle_started_at':now}
 tmp=path+'.tmp'; json.dump(d,open(tmp,'w')); os.replace(tmp,path)
-PYEOF
+TOPFEEPY
+  elif [ "$GRANT_DECISION" = "already-accounted" ]; then
+    log "grant jump +$BAL_DELTA already accounted (verified txHash / poll cleared since prev closing); NOT clearing cycle lock / settled flag / failed-burn counter again, pending nonce kept"
   elif python3 -c "import sys; sys.exit(0 if float('$BAL_DELTA')>0.5 else 1)" 2>/dev/null; then
     log "balance jump +$BAL_DELTA (<4.0): refund/transfer-sized, NOT a grant; pending claim nonce and cycle lock kept"
   fi
@@ -806,7 +949,7 @@ fi
 # (a) this run's --recover actually submitted a refund (nonce collision
 # risk with a just-sent refund tx), or (b) tx-submissions.jsonl has an
 # unresolved refund tx still inside its era window (submitted <1h ago;
-# era 256 blocks ~512s, so older = provably unable to land). A tracked
+# refund era 64 blocks ~128s, so older = provably unable to land). A tracked
 # channel that is merely unprofitable to refund at 100x must NOT stop
 # spending — that was a permanent-lock bug.
 UNRESOLVED_REFUND=$(python3 - "$STATE/tx-submissions.jsonl" <<'PYEOF' 2>/dev/null || echo ""
@@ -824,7 +967,7 @@ for line in lines:
                 x['result']=r; break
 now=time.time()
 for x in subs:
-    if x['result'] and not (x['result'].get('error') and 'timeout waiting for inclusion' in x['result']['error']):
+    if x['result'] and not (x['result'].get('error') and ('timeout waiting for inclusion' in x['result']['error'] or 'timeout waiting for finalization' in x['result']['error'])):
         continue
     try: ts=datetime.datetime.fromisoformat(x['ts'].replace('Z','+00:00')).timestamp()
     except Exception: continue
@@ -1433,6 +1576,73 @@ if new:
         for i in new: f.write(i+'\n')
     print('tracked channel id(s) for timeout recovery:', ', '.join(new))
 PYEOF
+        # LEAKFIX 2026-12-28 (fix 1): capture the session exit code
+        # run_attempt wrote to session-$idx.rc. A timeout-killed session
+        # (rc 124 timeout / 137 SIGKILL / 143 SIGTERM) must NEVER fall
+        # through to the no-channel / zero-fee-rotation classification
+        # below: the open may have landed and locked escrow while the
+        # output files are empty, so rotating to the next candidate
+        # double-opens and the burn is never counted. Priority: settled
+        # evidence first (no double-count), then live-balance recheck.
+        SESS_RC=$(cat "$STATE/session-$A_IDX.rc" 2>/dev/null || echo "")
+        log "session attempt $A_IDX rc=${SESS_RC:-unknown}"
+        SETTLED_EVIDENCE=0
+        if python3 - "$A_JSON" <<'SETTLEDPY' 2>/dev/null
+import json,sys
+try: d=json.load(open(sys.argv[1]))
+except Exception: sys.exit(1)
+def num(v):
+    try:
+        x=float(v)
+        return x/1e18 if x>1e6 else x
+    except Exception: return 0.0
+paid=num(d.get('minerPaid', d.get('miner_paid')))
+ok = d.get('settled') is True or (isinstance(d.get('settle_tx'),str) and d['settle_tx'].startswith('0x')) or paid>0
+sys.exit(0 if ok else 1)
+SETTLEDPY
+        then SETTLED_EVIDENCE=1; fi
+        if [ "$SESS_RC" = "124" ] || [ "$SESS_RC" = "137" ] || [ "$SESS_RC" = "143" ]; then
+          if [ "$SETTLED_EVIDENCE" = "1" ]; then
+            log "miner $A_MINER session timeout-killed rc=$SESS_RC but settled evidence present; normal settled classification below, no failed-burn double-count"
+          else
+            TIMEOUT_BAL_NOW=$(read_balance)
+            if [ "$TIMEOUT_BAL_NOW" != "?" ] && [ -n "$TIMEOUT_BAL_NOW" ] && python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER')-float('$TIMEOUT_BAL_NOW') < 0.5 else 1)" 2>/dev/null; then
+              python3 - "$A_JSON" "$A_ERR" "$STATE/open-channels.txt" <<'PRUNEPY' 2>/dev/null
+import re,sys,os
+ids=set()
+for p in sys.argv[1:3]:
+    try: ids.update(re.findall(r'"channel(?:Id|_id)?"\s*:\s*"(0x[0-9a-fA-F]{64})"', open(p).read()))
+    except Exception: pass
+out=sys.argv[3]
+if ids and os.path.exists(out):
+    keep=[l.strip() for l in open(out) if l.strip() and l.strip() not in ids]
+    open(out,'w').write(''.join(k+'\n' for k in keep))
+PRUNEPY
+              COMMITTED=$(python3 -c "print(f\"{max(0.0,float('$COMMITTED')-float('$A_ESCROW')):.4f}\")")
+              consume_unlock_exception timeout-killed-no-charge
+              log "miner $A_MINER session timeout-killed rc=$SESS_RC, no settled evidence, balance not charged (pre-open $BAL_AFTER now $TIMEOUT_BAL_NOW drop<0.5); no failed burn, no cooldown, STOP_SPEND=1 wait reconcile next heartbeat (never no-channel substitute)"
+              STOP_SPEND=1
+            else
+              consume_unlock_exception timeout-killed-opened-unsettled
+              record_burn_submission
+              miner_cooldown_record "$A_MINER" fail
+              CHANNELS_OPENED=$((CHANNELS_OPENED+1)); CHANNEL_OPENED=true
+              SPENT_MINER="$A_MINER"; SPENT_MODEL="$A_MODEL"; SPENT_ENDPOINT="$A_ENDPOINT"
+              log "miner $A_MINER session timeout-killed rc=$SESS_RC, no settled evidence, balance drop>=0.5 or unreadable (pre-open $BAL_AFTER now ${TIMEOUT_BAL_NOW:-?}); opened-unsettled failed-burn recorded, STOP_SPEND=1, running channel_discover 1800 to track escrow (never no-channel substitute)"
+              DISCOVER_OUT=$(timeout 300 node "$BASE/local/channel_discover.mjs" 1800 2>/dev/null); DISCOVER_RC=$?
+              echo "$DISCOVER_OUT" | tee -a "$LOG"
+              if [ "$DISCOVER_RC" -ne 0 ] || echo "$DISCOVER_OUT" | grep -q "scan incomplete"; then
+                log "WARN timeout-killed channel discover incomplete (rc=$DISCOVER_RC); next heartbeat balance-drop reconcile retries (late-burn dedup/already-counted match prevents double-count)"
+              fi
+              if python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER') < $CYCLE_LOCK_BELOW else 1)" 2>/dev/null; then
+                python3 -c "import json,time; json.dump({'failedAt':int(time.time()),'miner':'$A_MINER'},open('$STATE/failed-wait-refund.json','w'))" 2>/dev/null
+                log "cycle lock: balance $BAL_AFTER < $CYCLE_LOCK_BELOW timeout-killed opened-unsettled; stopping, wait for escrow refund before next spend"
+              fi
+              STOP_SPEND=1
+            fi
+            continue
+          fi
+        fi
         # AUDIT7 P1-1 cause priority: [flop-cause] appends the raw cause to
         # the outcome-unknown message; a known non-open error (capacity /
         # OfferNonceUsed / no-offer / BadNonce / Priority too low /

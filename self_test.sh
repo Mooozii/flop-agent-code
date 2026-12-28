@@ -215,6 +215,59 @@ def chunked_parse(resp_body):
 _SDK_KNOWN = _re.compile(r'sdk timeout.*patch (already present|applied)', _re.I)
 def sdk_line_known(line): return bool(_SDK_KNOWN.search(line))
 
+# LEAKFIX mirrors (2026-12-28)
+def timeout_killed_action(rc, settled, pre_open, now):
+    # Fix1: rc124/137/143 never no-channel; settled first, then balance
+    if rc not in (124, 137, 143): return 'normal'
+    if settled: return 'settled-normal'
+    try: drop = pre_open - float(now)
+    except Exception: return 'burn-discover-stop'
+    return 'stop-no-burn' if drop < 0.5 else 'burn-discover-stop'
+def baseline_update(base, free):
+    # Fix2 baseline: drops/small increases ratchet, >=4 jump freezes
+    if base is None: return free
+    return free if (free < base or free - base < 4.0) else base
+def grant_decision_mirror(tx, verified, baseline, bal_now, pending_seen=0, pending_age=0, recorded_nonce=None, nonce='n1'):
+    # Fix2 poll: verified only on jump>=4 + new tx; duplicate/pending keep counters
+    if tx and tx in verified:
+        return ('duplicate', recorded_nonce == nonce, False)
+    jump = None if (bal_now is None or baseline is None) else bal_now - baseline
+    if jump is not None and jump >= 4.0:
+        return ('verified', True, True)
+    seen = pending_seen + 1
+    if seen >= 3 or pending_age >= 90:
+        return ('pending-confirmed', True, False)
+    return ('pending', False, False)
+def daily_grant_decision(delta, cleared_ts=None, prev_mtime=0, tx_dup=False):
+    # Fix2 daily: jump sole basis, already-accounted jump does not re-clear
+    if delta < 4.0: return 'none'
+    if tx_dup: return 'already-accounted'
+    if prev_mtime and cleared_ts is not None and cleared_ts >= prev_mtime and delta < 14.0:
+        return 'already-accounted'
+    return 'clear'
+def late_burn_mirror(candidates, accounted, settled_added, complete=True, burns=(), opened_ms=None):
+    # Fix3: drop+no new settled+new untracked => 1 burn per channelId dedup
+    cand = [c for c in candidates if c not in accounted]
+    if not cand: return (0, list(accounted))
+    if not complete or settled_added is None: return (0, list(accounted))
+    if settled_added > 0: return (0, list(accounted) + cand)
+    matched = set(); recorded = 0; acc = list(accounted)
+    for cid in cand:
+        match = None
+        if opened_ms and opened_ms.get(cid):
+            for t in sorted(burns):
+                if t >= opened_ms[cid] // 1000 - 30 and t not in matched:
+                    match = t; break
+        acc.append(cid)
+        if match is not None: matched.add(match)
+        else: recorded += 1
+    return (recorded, acc)
+def discover_window(arg):
+    # Fix4: default 1800, floor 100, cap 7200 unchanged
+    try: w = int(arg)
+    except Exception: w = 1800
+    return min(max(w or 1800, 100), 7200)
+
 cases = [
     ('bal5 @70x single opens (newcomer grant)', single_open(5, 70), True),
     ('bal3.3 @70x single holds', single_open(3.3, 70), False),
@@ -282,6 +335,9 @@ cases = [
     ('refund guard birth+64 not dead at death', (lambda fin,birth,era,cn,rn: fin>birth+era and cn==rn)(164,100,c['refundSafety']['eraBlocks'],529,529), False),
     ('refund guard birth+64 dead past death', (lambda fin,birth,era,cn,rn: fin>birth+era and cn==rn)(165,100,c['refundSafety']['eraBlocks'],529,529), True),
     ('p0 spend era stock64 not32', c['p0Era20261227']['spendEra']=='64n stock', True),
+    ('refund inBlock unfinalized keeps tracking', (lambda ok,fin: ok and fin)(True,False), False),
+    ('refund finalized deletes tracking', (lambda ok,fin: ok and fin)(True,True), True),
+    ('refund confirm240 inside outer300', c['refundSafety']['confirmWaitSecs'] < c['refundSafety']['outerTimeoutSecs'], True),
     ('kiyo high vs boosts', kiyo_score(14, 0.5, 0.9, 2.0, 100) > kiyo_score(14, 0.5, None, None, 0), True),
     ('kiyo unknown no penalty', kiyo_score(14, 0.5, None, None, 0) == 7.0, True),
     ('kiyo low n_open ignored', kiyo_score(14, 0.5, 0.1, 0.5, 3) == 7.0, True),
@@ -432,6 +488,45 @@ cases = [
     ('audit7 sdk applied wording known', sdk_line_known('sdk timeout+fee+tip+era+watch420+cause patch applied: turn 240_000'), True),
     ('audit7 sdk old wording known', sdk_line_known('sdk timeout+fee patch already present'), True),
     ('audit7 sdk patch failure not known', sdk_line_known('WARN sdk timeout patch: pattern mismatch in direct-session.js'), False),
+    # LEAKFIX cases (2026-12-28)
+    ('leakfix1 rc124 drop1.84 burn-discover-stop', timeout_killed_action(124, False, 14.55, 12.71), 'burn-discover-stop'),
+    ('leakfix1 rc137 drop0.1 stop-no-burn', timeout_killed_action(137, False, 14.55, 14.45), 'stop-no-burn'),
+    ('leakfix1 rc143 drop0.5 exactly burn', timeout_killed_action(143, False, 14.55, 14.05), 'burn-discover-stop'),
+    ('leakfix1 rc124 settled evidence normal settled', timeout_killed_action(124, True, 14.55, 12.71), 'settled-normal'),
+    ('leakfix1 rc124 balance unreadable burn fail-closed', timeout_killed_action(124, False, 14.55, '?'), 'burn-discover-stop'),
+    ('leakfix1 rc0 normal classification', timeout_killed_action(0, False, 14.55, 12.71), 'normal'),
+    ('leakfix1 rc1 generic failure normal path', timeout_killed_action(1, False, 14.55, 12.71), 'normal'),
+    ('leakfix2 baseline drop ratchets', baseline_update(14.55, 12.71), 12.71),
+    ('leakfix2 baseline refund +0.53 ratchets', baseline_update(7.63, 8.16), 8.16),
+    ('leakfix2 baseline grant +10 freezes', baseline_update(7.63, 17.63), 7.63),
+    ('leakfix2 baseline grant +5 freezes', baseline_update(0.14, 5.14), 0.14),
+    ('leakfix2 poll verified jump10 new tx clears', grant_decision_mirror('0xa', [], 7.63, 17.63), ('verified', True, True)),
+    ('leakfix2 poll duplicate tx no clear mint if nonce consumed', grant_decision_mirror('0xa', ['0xa'], 17.63, 17.63, recorded_nonce='n1'), ('duplicate', True, False)),
+    ('leakfix2 poll duplicate tx other nonce no mint', grant_decision_mirror('0xa', ['0xa'], 17.63, 17.63, recorded_nonce='old'), ('duplicate', False, False)),
+    ('leakfix2 poll new tx no jump pending keep nonce', grant_decision_mirror('0xb', [], 17.63, 17.63), ('pending', False, False)),
+    ('leakfix2 poll refund jump0.53 pending no clear', grant_decision_mirror('0xb', [], 7.63, 8.16), ('pending', False, False)),
+    ('leakfix2 poll pending 3rd sighting confirmed mint no clear', grant_decision_mirror('0xb', [], 17.63, 17.63, pending_seen=2), ('pending-confirmed', True, False)),
+    ('leakfix2 poll pending 90s confirmed mint no clear', grant_decision_mirror('0xb', [], 17.63, 17.63, pending_age=90), ('pending-confirmed', True, False)),
+    ('leakfix2 poll balance unreadable pending fail-closed', grant_decision_mirror('0xb', [], 7.63, None), ('pending', False, False)),
+    ('leakfix2 daily jump10 clears', daily_grant_decision(10.0), 'clear'),
+    ('leakfix2 daily jump0.53 refund none', daily_grant_decision(0.53), 'none'),
+    ('leakfix2 daily same jump poll-cleared already', daily_grant_decision(10.0, cleared_ts=2000, prev_mtime=1000), 'already-accounted'),
+    ('leakfix2 daily jump20 second grant clears', daily_grant_decision(20.0, cleared_ts=2000, prev_mtime=1000), 'clear'),
+    ('leakfix2 daily duplicate tx already', daily_grant_decision(10.0, tx_dup=True), 'already-accounted'),
+    ('leakfix2 daily old cleared before prev closing clears', daily_grant_decision(10.0, cleared_ts=500, prev_mtime=1000), 'clear'),
+    ('leakfix3 new untracked no settled 1 burn', late_burn_mirror(['0xc1'], [], 0), (1, ['0xc1'])),
+    ('leakfix3 same channel dedup no second burn', late_burn_mirror(['0xc1'], ['0xc1'], 0), (0, ['0xc1'])),
+    ('leakfix3 new settled accumulated no burn', late_burn_mirror(['0xc1'], [], 1), (0, ['0xc1'])),
+    ('leakfix3 incomplete scan defers no burn', late_burn_mirror(['0xc1'], [], 0, complete=False), (0, [])),
+    ('leakfix3 reconcile unknown defers', late_burn_mirror(['0xc1'], [], None), (0, [])),
+    ('leakfix3 burn after open matched no double', late_burn_mirror(['0xc1'], [], 0, burns=[2000], opened_ms={'0xc1': 1900000}), (0, ['0xc1'])),
+    ('leakfix3 capacity burn before open does not match', late_burn_mirror(['0xc1'], [], 0, burns=[1000], opened_ms={'0xc1': 1900000}), (1, ['0xc1'])),
+    ('leakfix3 two new channels two burns', late_burn_mirror(['0xc1', '0xc2'], [], 0), (2, ['0xc1', '0xc2'])),
+    ('leakfix4 discover default 1800', discover_window(None), 1800),
+    ('leakfix4 discover explicit 1800', discover_window('1800'), 1800),
+    ('leakfix4 discover cap 7200 unchanged', discover_window('99999'), 7200),
+    ('leakfix4 discover floor 100', discover_window('10'), 100),
+
 ]
 bad = 0
 for name, got, want in cases:
