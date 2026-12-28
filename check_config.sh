@@ -129,7 +129,7 @@ chk('audit7 prompt 3 sentences', (not _prompt) or ('共享隧道域名不做车�
 _lf = cfg.get('leakFix20261228', {})
 chk('leakfix1 sess rc captured in classify', 'SESS_RC=$(cat "$STATE/session-$A_IDX.rc"' in daily and 'session attempt $A_IDX rc=' in daily)
 chk('leakfix1 rc124/137/143 branch before cause priority', daily.index('SESS_RC" = "124"') < daily.index('AUDIT7 P1-1 cause priority') and '"137"' in daily and '"143"' in daily and 'never no-channel substitute' in daily)
-chk('leakfix1 timeout drop>=0.5 burn+discover+stop', 'timeout-killed-opened-unsettled' in daily and 'opened-unsettled failed-burn recorded, STOP_SPEND=1, running channel_discover 1800' in daily)
+chk('leakfix1 timeout drop>=0.5 burn+discover+stop', 'timeout-killed-opened-unsettled' in daily and 'opened-unsettled failed-burn recorded, STOP_SPEND=1, running channel_discover (flopscan primary, RPC 600 fallback)' in daily)
 chk('leakfix1 timeout drop<0.5 no burn stop reconcile', 'timeout-killed-no-charge' in daily and 'drop<0.5); no failed burn, no cooldown, STOP_SPEND=1 wait reconcile' in daily)
 chk('leakfix1 settled evidence no double-count', 'SETTLED_EVIDENCE' in daily and 'settled evidence present; normal settled classification below, no failed-burn double-count' in daily)
 chk('leakfix2 poll grant decision verified only clears', 'grant_decision()' in poll and 'verified measured balance jump >=4.0 + new txHash' in poll and poll.count('GRANT LANDED') == 1)
@@ -143,9 +143,10 @@ chk('leakfix3 settled added result line', 'settled_reconcile_result added=' in r
 chk('leakfix3 settled new means no burn', 'settled reconcile accumulated' in daily and 'no failed-burn for candidate(s)' in daily)
 chk('leakfix3 incomplete defers pending', 'deferring' in daily and 'pending saved, rescan next heartbeat, no burn yet' in daily)
 chk('leakfix3 already-counted burn matched', 'already counted by failed-burn at' in daily and 'openedAtMs' in daily and 'openedAtMs' in disc)
-chk('leakfix4 discover window 1800 cap 7200', _lf.get('channelDiscoverWindowBlocks')==1800 and _lf.get('channelDiscoverWindowCapBlocks')==7200 and "process.argv[2] || '1800'" in disc and '|| 1800, 100), 7200' in disc and 'channel_discover.mjs" 1800' in daily and 'channel_discover.mjs" 600' not in daily)
+chk('discover dual-track flopscan primary finalized verify', 'flopscanCandidates' in disc and 'compute-channels?agent=' in disc and 'getFinalizedHead' in disc and 'channels.at(finHash' in disc and 'RECENT_BLOCKS = 1800' in disc and 'stale untracked, not tracking' in disc)
+chk('discover fallback window 600 cap 7200', _lf.get('channelDiscoverWindowBlocks')==600 and _lf.get('channelDiscoverWindowCapBlocks')==7200 and _lf.get('channelDiscoverRecentBlocks')==1800 and _lf.get('channelDiscoverOuterTimeoutSecs')==180 and "process.argv[2] || '600'" in disc and '|| 600, 100), 7200' in disc and 'channel_discover.mjs" 600' in daily and 'channel_discover.mjs" 1800' not in daily and 'timeout 180 node "$BASE/local/channel_discover.mjs"' in daily)
 chk('leakfix4 discover result ids line', 'discover_result newly_tracked_ids=' in disc and 'discover_result newly_tracked_ids=' in daily)
-chk('leakfix prompt sentences', (not _prompt) or ('timeout 强杀' in _prompt and '重复/延迟的 success' in _prompt and '迟到失败烧费' in _prompt and '默认扫 1800 块' in _prompt))
+chk('leakfix prompt sentences', (not _prompt) or ('timeout 强杀' in _prompt and '重复/延迟的 success' in _prompt and '迟到失败烧费' in _prompt and 'flopscan 索引主查' in _prompt and 'RPC 扫 600 块兜底' in _prompt))
 
 bad = [n for n, ok in checks if not ok]
 for n, ok in checks: print(('PASS ' if ok else 'FAIL ') + n)

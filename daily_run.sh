@@ -446,9 +446,10 @@ PREV_BAL=$(cat "$STATE/last-balance.txt" 2>/dev/null || echo "")
 PREV_BAL_MTIME=$(stat -c %Y "$STATE/last-balance.txt" 2>/dev/null || echo 0)
 if [ -n "$PREV_BAL" ] && [ "$BAL_AFTER" != "?" ] \
    && python3 -c "import sys; sys.exit(0 if float('$PREV_BAL')-float('$BAL_AFTER')>0.3 else 1)" 2>/dev/null; then
-  # LEAKFIX 2026-12-28 (fix 3+4): discover window 600 -> 1800 blocks
-  # (cap 7200 unchanged; outer timeout 150 -> 300 so the wider scan can
-  # finish). Settled reconcile now ALWAYS runs in this branch (not only
+  # Discover dual-track (2026-12-28): flopscan index primary + finalized
+  # on-chain verify (seconds); RPC event-scan fallback window 600 only
+  # when flopscan is down (1800-block scan timed out every heartbeat,
+  # last-balance never converged, heartbeat stretched 10-12min). Settled reconcile now ALWAYS runs in this branch (not only
   # when settled-since-grant is absent) so the late-burn decision below
   # knows whether NEW settled accumulated; channel-id dedup inside
   # settled_reconcile makes re-running safe. If discover finds a NEW
@@ -456,8 +457,8 @@ if [ -n "$PREV_BAL" ] && [ "$BAL_AFTER" != "?" ] \
   # that open was a failed burn nobody counted (killed/outcome-unknown
   # attempt classified no-channel): record exactly 1 failed-burn,
   # deduped persistently by channelId in state/late-open-burns.json.
-  log "balance dropped $PREV_BAL -> $BAL_AFTER; scanning recent 1800 blocks for untracked escrow (RPC420 late reconcile, tracked channels do not suppress scan)"
-  DISCOVER_OUT=$(timeout 300 node "$BASE/local/channel_discover.mjs" 1800 2>/dev/null); DISCOVER_RC=$?
+  log "balance dropped $PREV_BAL -> $BAL_AFTER; discovering untracked escrow (flopscan primary + finalized verify, RPC 600 fallback; tracked channels do not suppress scan)"
+  DISCOVER_OUT=$(timeout 180 node "$BASE/local/channel_discover.mjs" 600 2>/dev/null); DISCOVER_RC=$?
   echo "$DISCOVER_OUT" | tee -a "$LOG"
   DISCOVER_OK=1
   if [ "$DISCOVER_RC" -ne 0 ] || echo "$DISCOVER_OUT" | grep -q "scan incomplete"; then
@@ -1628,8 +1629,8 @@ PRUNEPY
               miner_cooldown_record "$A_MINER" fail
               CHANNELS_OPENED=$((CHANNELS_OPENED+1)); CHANNEL_OPENED=true
               SPENT_MINER="$A_MINER"; SPENT_MODEL="$A_MODEL"; SPENT_ENDPOINT="$A_ENDPOINT"
-              log "miner $A_MINER session timeout-killed rc=$SESS_RC, no settled evidence, balance drop>=0.5 or unreadable (pre-open $BAL_AFTER now ${TIMEOUT_BAL_NOW:-?}); opened-unsettled failed-burn recorded, STOP_SPEND=1, running channel_discover 1800 to track escrow (never no-channel substitute)"
-              DISCOVER_OUT=$(timeout 300 node "$BASE/local/channel_discover.mjs" 1800 2>/dev/null); DISCOVER_RC=$?
+              log "miner $A_MINER session timeout-killed rc=$SESS_RC, no settled evidence, balance drop>=0.5 or unreadable (pre-open $BAL_AFTER now ${TIMEOUT_BAL_NOW:-?}); opened-unsettled failed-burn recorded, STOP_SPEND=1, running channel_discover (flopscan primary, RPC 600 fallback) to track escrow (never no-channel substitute)"
+              DISCOVER_OUT=$(timeout 180 node "$BASE/local/channel_discover.mjs" 600 2>/dev/null); DISCOVER_RC=$?
               echo "$DISCOVER_OUT" | tee -a "$LOG"
               if [ "$DISCOVER_RC" -ne 0 ] || echo "$DISCOVER_OUT" | grep -q "scan incomplete"; then
                 log "WARN timeout-killed channel discover incomplete (rc=$DISCOVER_RC); next heartbeat balance-drop reconcile retries (late-burn dedup/already-counted match prevents double-count)"

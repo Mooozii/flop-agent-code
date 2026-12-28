@@ -251,12 +251,15 @@
   },
   "leakFix20261228": {
     "date": "2026-12-28",
-    "timeoutKilledSession": "classify reads session-$idx.rc; rc 124/137/143 + no settled evidence never falls through to no-channel/zero-fee rotation: live balance drop>=0.5 vs pre-open (or unreadable) = opened-unsettled failed-burn + channel_discover 1800 + STOP_SPEND=1; drop<0.5 = no burn/cooldown, STOP_SPEND wait reconcile; settled evidence = normal settled path, no double-count",
+    "timeoutKilledSession": "classify reads session-$idx.rc; rc 124/137/143 + no settled evidence never falls through to no-channel/zero-fee rotation: live balance drop>=0.5 vs pre-open (or unreadable) = opened-unsettled failed-burn + channel_discover dual-track + STOP_SPEND=1; drop<0.5 = no burn/cooldown, STOP_SPEND wait reconcile; settled evidence = normal settled path, no double-count",
     "grantClearing": "top-fee-unlock/cycle-lock/settled-since-grant clear and GRANT LANDED report ONLY on measured balance jump>=4.0 vs recorded baseline (state/grant-accounting.json) + txHash not already verified; duplicate/delayed HTTP200 keeps counters/locks, no new-grant report; pending tx re-asked same nonce, after >=3 sightings or >=90s without jump recorded verified-without-clearing and fresh nonce minted for claiming progression (fail closed on counters); daily jump>=4.0 remains sole basis there, records/dedups fresh txHash, same jump already cleared by poll since prev closing does not clear twice (jump>=14 may be a second grant)",
     "grantBaseline": "poll check_balance ratchets baseline on drops and <4.0 increases, freezes on >=4.0 jump until verified; daily resets baseline to measured closing balance each heartbeat",
     "lateOpenBurn": "next heartbeat PREV_BAL-BAL_AFTER>0.3 + settled_reconcile always runs (added=N result line) + channel_discover new untracked open: no new settled => exactly 1 failed-burn per channelId, persistent dedup state/late-open-burns.json (accounted/pendingCandidates/records); incomplete scan defers with pending candidates; burn already recorded at/after openedAtMs matched one-to-one, no double-count; new settled accumulated => no burn",
-    "channelDiscoverWindowBlocks": 1800,
+    "channelDiscoverWindowBlocks": 600,
     "channelDiscoverWindowCapBlocks": 7200,
-    "channelDiscoverOuterTimeoutSecs": 300
+    "channelDiscoverOuterTimeoutSecs": 180,
+    "channelDiscoverPrimary": "flopscan compute-channels?agent=<addr>&limit=20 open/pendingAck candidates, each verified on chain at getFinalizedHead via rpc_failover computeChannel.channels.at(finHash,id) (agent+state), openedAtMs from opened-block timestamp; recency guard openedBlock within 1800 of finalized head (ancient index opens logged, never tracked, no late-burn for stale channels); measured ~4s internal",
+    "channelDiscoverFallback": "only when flopscan unavailable/timeout (8s): RPC ForceOpenRequested/ChannelOpened event scan, window 600 blocks (measured ~112s, bounded); incomplete scan keeps last-balance for next-heartbeat rescan",
+    "channelDiscoverRecentBlocks": 1800
   }
 }

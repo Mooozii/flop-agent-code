@@ -263,10 +263,13 @@ def late_burn_mirror(candidates, accounted, settled_added, complete=True, burns=
         else: recorded += 1
     return (recorded, acc)
 def discover_window(arg):
-    # Fix4: default 1800, floor 100, cap 7200 unchanged
+    # Dual-track fallback: default 600, floor 100, cap 7200
     try: w = int(arg)
-    except Exception: w = 1800
-    return min(max(w or 1800, 100), 7200)
+    except Exception: w = 600
+    return min(max(w or 600, 100), 7200)
+def discover_recent(opened_block, fin_head, recent=1800):
+    # Recency guard mirror: ancient index opens never newly tracked
+    return opened_block is not None and opened_block >= fin_head - recent
 
 cases = [
     ('bal5 @70x single opens (newcomer grant)', single_open(5, 70), True),
@@ -522,10 +525,13 @@ cases = [
     ('leakfix3 burn after open matched no double', late_burn_mirror(['0xc1'], [], 0, burns=[2000], opened_ms={'0xc1': 1900000}), (0, ['0xc1'])),
     ('leakfix3 capacity burn before open does not match', late_burn_mirror(['0xc1'], [], 0, burns=[1000], opened_ms={'0xc1': 1900000}), (1, ['0xc1'])),
     ('leakfix3 two new channels two burns', late_burn_mirror(['0xc1', '0xc2'], [], 0), (2, ['0xc1', '0xc2'])),
-    ('leakfix4 discover default 1800', discover_window(None), 1800),
-    ('leakfix4 discover explicit 1800', discover_window('1800'), 1800),
-    ('leakfix4 discover cap 7200 unchanged', discover_window('99999'), 7200),
-    ('leakfix4 discover floor 100', discover_window('10'), 100),
+    ('discover fallback default 600', discover_window(None), 600),
+    ('discover fallback explicit 600', discover_window('600'), 600),
+    ('discover recent open tracked', discover_recent(2105000, 2105581), True),
+    ('discover ancient open stale', discover_recent(1631874, 2105581), False),
+    ('discover recent boundary', discover_recent(2105581-1800, 2105581), True),
+    ('discover fallback cap 7200 unchanged', discover_window('99999'), 7200),
+    ('discover fallback floor 100', discover_window('10'), 100),
 
 ]
 bad = 0
