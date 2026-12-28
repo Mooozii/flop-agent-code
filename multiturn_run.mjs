@@ -114,6 +114,22 @@ async function chainFacts(api, addr) {
 }
 async function voucherBalance(api, addr) {
   try {
+    // Agent voucher asset id from ledger instruments (id may change,
+    // never hardcode); fallback: scan assets.account for our entries.
+    let assetId = null;
+    try {
+      const inst = await api.query.ledger.instruments.entries();
+      for (const [key, val] of inst) {
+        const v = val.unwrap ? val.unwrap() : val;
+        const j = v.toJSON ? v.toJSON() : v;
+        if (JSON.stringify(j).includes("Agent")) { assetId = key.args[0]; break; }
+      }
+    } catch {}
+    if (assetId !== null && api.query.assets?.account) {
+      const acc = await api.query.assets.account(assetId, addr);
+      if (acc?.isSome) return acc.unwrap().balance.toString();
+      return "0";
+    }
     if (!api.query.assets?.account) return null;
     const entries = await api.query.assets.account.entries();
     let total = 0n, found = false;
@@ -394,11 +410,13 @@ async function allowanceWait(api, rec, totalGn) {
       const chOpt = await api.query.computeChannel.channels.at(finHash, rec.channelId);
       if (!chOpt?.isSome) return;
       const ch = chOpt.unwrap();
-      const authored = Number((ch.authoredOpenedAt ?? ch.openedAt).toString());
+      let authored = Number(ch.openedAt.toString());
+      try { const ao = await api.query.computeChannel.channelAuthoredOpenedAt.at(finHash, rec.channelId); if (ao?.isSome) authored = Number(ao.unwrap().toString()); } catch {}
       const maxDur = Number(ch.sla.maxDuration.toString());
       const endBlock = Number(ch.openedAt.toString()) + maxDur;
-      const snap = ch.snapshotCap?.isSome ? BigInt(ch.snapshotCap.unwrap().toString()) : null;
-      const cur = ch.currentCap?.isSome ? BigInt(ch.currentCap.unwrap().toString()) : null;
+      let snap = null, cur = null;
+      try { const sn = await api.query.computeChannel.channelCalibrationSnapshots.at(finHash, rec.channelId); const v = sn?.isSome ? sn.unwrap() : sn; if (v?.capGflopsPerSec) snap = BigInt(v.capGflopsPerSec.toString()); } catch {}
+      try { const bc = await api.query.hwCalibration.benchmarkBurstCaps.at(finHash, rec.miner); const v = bc?.isSome ? bc.unwrap() : bc; if (v?.capGflopsPerSec) cur = BigInt(v.capGflopsPerSec.toString()); } catch {}
       const cap = snap !== null && cur !== null ? (snap < cur ? snap : cur) : (snap ?? cur);
       if (!cap || cap <= 0n) return;
       const needBlock = authored + Number((totalGn + cap - 1n) / cap) + 2;
