@@ -161,6 +161,7 @@ chk('batchB signAsync tip only', 'signAsync' in mt and 'Inject tip ONLY' in mt a
 chk('batchB settle gate phases + flopscan endpoint', 'buildSettlementArgs' in mt and 'phase === "finalize"' in mt and 'compute-channels?agent=' in mt and '/api/channels/' not in mt)
 chk('batchB zero receipt + maxDuration exclusion', 'zero_receipt_handoff' in mt and 'maxDuration > 3600' in timeout)
 chk('batchB prefill', 'multiturn_corpora.json' in mt and 'max_tokens: maxTokens' in mt and '/no_think' in mt and 'allowanceWait' in mt and 'minerFetch' in mt and 'outcome_without_history' in mt)
+chk('batchB escrow window floor cap', 'escrowWindowPlan' in mt and 'ESCROW / (rate * tariff)' in mt and 'windowSeconds: escrowPlan.windowSeconds' in mt and 'windowSeconds: 14400' not in mt and cfg['multiTurn']['windowSeconds']==3600 and 'bare-open floor' in cfg['multiTurn'].get('escrowWindow',''))
 chk('batchB dry-run no enabled launch', 'dry_run_no_launch' in mt and 'if (!dry && !existsSync' in mt)
 chk('batchB settled reconcile UA', 'user-agent' in recon0)
 

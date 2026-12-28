@@ -1,193 +1,52 @@
 {
-  "capScreening": {
-    "minCap": 1000,
-    "minCapPosFraction": 0.5,
-    "minSamples": 10,
-    "recentChannels": 30,
-    "recent5MinCapPos": 3
-  },
-  "estOpenFeePerMultiplierX": 0.0119,
-  "faucet": {
-    "agentGrantFlop": 5,
-    "cap24hFlop": 100,
-    "minRefillSpendFlop": 0.425,
-    "refillFlop": 10
-  },
-  "hardReserveFlop": 1.5,
-  "multiTurn": {
-    "escrowFlop": 1.0,
-    "feeGateX": 100,
-    "maxFeeMultiplierRaw": "100n*10n**18n",
-    "maxTokens": 256,
-    "warmupMaxTokens": 64,
-    "minBalanceToOpen": 15,
-    "minRate": 4000,
-    "parallelRamp": [
-      1,
-      2
-    ],
-    "rampSettledPaidRequired": 2,
-    "rampVoucherIncreaseRequired": 2,
-    "turns": 13,
-    "windowSeconds": 14400,
-    "topUp": "forbidden (max=min=budget=1.0, beforeSpend refuses topUp)",
-    "settleFeeGateFlop": 1.5,
-    "settleMode": "cooperative only; forceSettle phase gate force+finalize>1.5, finalize phase gate finalize alone>1.5, never auto-submit",
-    "pool": {
-      "model": "qwen/qwen3-14b",
-      "minEscrowMax": 1.0,
-      "nonSslip": true,
-      "capMin": 4000,
-      "coopRateMin": 0.8,
-      "subsetEscrowBand": [
-        0.9,
-        1.2
-      ],
-      "subsetRateMin": 0.85,
-      "subsetMinClosed": 5,
-      "flopscanCacheHours": 1,
-      "rank": "freePlaces>=3, subset coop, kiyoSuccess sort-only, typicalGn/cap; operator cap + same-tier shuffle; beforeSpend readMinerCapacity at best block",
-      "kiyo": "sort-only, never eligibility gate",
-      "sources": "operator tables + hayes + ep-trackingport.json (min_escrow unknown rows need escrow~1.0 subset proof n>=5 rate>=0.85)"
+  "audit7": {
+    "burnLimitLastQuota": "TOP_FEE_UNLOCK and attempts remaining<=1 -> BURN_LIMIT=1 even balance>5.0; 90min burn cooldown only when balance<=5.0 (LOW_BAL_BURN)",
+    "causePriority": "known non-open cause (MinerCapacityFullyReserved/TooManyCapacityReservations/OfferNonceUsed/no live signed offer/BadNonce/Priority is too low/Transaction is outdated/era expired|exhausted/ancient birth/State already discarded) + no settled/minerPaid -> skip channel-opened branch, prune expectedId from open-channels.txt, precise classification below",
+    "chunkedGuard": "claim_direct.mjs chunked parse breaks on i<0 || !Number.isFinite(n) || n<=0",
+    "codeRepoFiles": "local/ip_cooldown.py + local/channel_discover.mjs + local/settled_reconcile.mjs prepared in gh-code-push (sanitize-checked, no address/secrets/ports)",
+    "date": "2026-12-27",
+    "exceptionConsumeOnResult": "unlock-exception-once armed at fee-check (UNLOCK_EXCEPTION=1), file removed only on settled/real burn/outcome unknown/inclusion-fate stop/failed attempt; zero-fee rotate + guard-blocked runs keep it",
+    "hookWhitelist": "sdk timeout.*patch (already present|applied) wildcard in flop-heartbeat-shadow; multiturn hook has no sdk pattern",
+    "lateSettledReconcile": {
+      "bothSourcesFail": "exit 3, keep last-balance, rescan next heartbeat",
+      "dedup": "channel id in cycle-lock.json reconciledChannelIds; normal settle path records its id too",
+      "fallback": "chain computeChannel.Settled events (no agent field) intersect ChannelOpened/ForceOpenRequested agent==us + tracked open-channels ids",
+      "helper": "local/settled_reconcile.mjs",
+      "needMinerPaidFlop": 0.425,
+      "primary": "flopscan /api/compute-channels?agent=&limit=10 PAID settled minerPaid>0 (verified live 2026-12-27 HTTP 200)",
+      "trigger": "balance drop>0.3 vs PREV_BAL and no settled-since-grant",
+      "windowMinutes": 20
     },
-    "prefill": {
-      "corpora": 24,
-      "corpusChars": "~48k assembled (~12k tokens) rotating real long texts",
-      "slowTurnSecs": 150,
-      "contextMarginTokens": 1500
-    }
-  },
-  "note": "Single source for numeric rules. Scripts do NOT read this yet (conservative); check_config.sh lints script constants against it. Change here + scripts together, then run check_config.sh and self_test.sh.",
-  "reserveBufferFlop": 0.02,
-  "singleTurn": {
-    "committedCapFractionAtBalanceGte50": 0.5,
-    "escrowFlop": "dynamic max(0.55,min_escrow+0.02) cap 1.0; escrow fallback cap 2.02 when no <=1.0 candidate (review1)",
-    "feeGateX": 70,
-    "lowBalanceSingleSessionBelow": 10,
-    "maxAttempts": 10,
-    "parallelBase": 1,
-    "parallelWhileMultiturn": 1,
-    "mode": "unlock-only"
-  },
-  "updated": "2026-12-28",
-  "version": 2,
-  "voucher": {
-    "gnCoefficient": 2e-08,
-    "mintFormula": "min(escrow, G_n * 2e-8)"
-  },
-  "topFeeUnlock": {
-    "afterHoursAboveGate": 0,
-    "gateX": 70,
-    "maxFailedBurnsPer24h": 2,
-    "maxFailedBurnsPerCycle": 2,
-    "settledUnlockCounts": false,
-    "grantLandingResetsCounter": true,
-    "escrowFlop": "dynamic",
-    "parallel": 1,
-    "targetChannels": 1,
-    "note": "supplement 2026-12-25: cap counts FAILED burns only; settled unlock free; grant resets; else 100x caps claiming 20/day"
-  },
-  "refund": {
-    "maxFeeEscrowFraction": 0.5,
-    "lowBalanceExceptionBelowFlop": 1.5,
-    "lowBalanceExceptionRequiresNetPositive": true,
-    "deadlockException": "balance below open threshold + refill locked refunds when fee+tip < escrow (tip included, supp4)"
-  },
-  "rescueMode": {
-    "escrowFlop": 0.52,
-    "feeGateX": 35,
-    "maxAttempts": 1,
-    "parallel": 1,
-    "requiresRefillLocked": true,
-    "requiresNoTrackedOpenChannel": true,
-    "reserveTemporarilyFeeOnly": false,
-    "minerMinEscrowMaxFlop": 0.52,
-    "projectedFloorFlop": 0.25
-  },
-  "cycleLock": {
-    "belowBalanceFlop": 10,
-    "minMinerPaidFlop": 0.425,
-    "timeoutHours": 48,
-    "resetOn": [
-      "grantLanded",
-      "agent_spend_missing after 600s grace + 2 consecutive",
-      "48h expiry"
-    ],
-    "failedSpendBelowBalance": "stop run; opened-unsettled waits escrow refund",
-    "balanceGteBelow": "normal rules"
-  },
-  "kiyoIndex": {
-    "cacheTtlSeconds": 600,
-    "staleAfterSeconds": 1800,
-    "minNOpen": 5,
-    "vsFactorBase": 0.8,
-    "vsFactorSlope": 0.2,
-    "vsCap": 2.5,
-    "role": "sort overlay only; cap/offer/probe authoritative; endpoints never used",
-    "feeHistoryFile": "state/fee-multiplier-history.jsonl"
+    "promptSync": "scheme-prompt-v30-github.md: shared-tunnel fleet note, cause priority, exception-on-result + late settled reconcile"
   },
   "batch1": {
-    "survivalFloor": "2*unlockCost+0.25, unlockCost=0.55+estFee+effectiveTip(~0.10@100x) (~3.93@100x); NON-unlock only",
-    "unlockFloorFlop": 0.25,
-    "tipFlop": "effective tier from state/effective-tip.json (~0.08-0.10 @100x)",
-    "unlockEscrowMinFlop": 0.55,
-    "escrowFormula": "max(0.55,min_escrow+0.02) cap 1.0; fallback min(2.02,bal-fee-tip-0.25) cheapest-first when no cheap candidate (review1 2026-12-25)",
-    "singleTurnMode": "on-demand unlock only, parallel 1, stop at cumulative minerPaid>=0.425",
-    "ranking": "reliability-first (recent paid, success>=0.95, load, min_escrow<=0.60 cheap, 8B allowed)",
     "above70xUnlock": "direct, no 24h wait, max 2 FAILED burns/rolling 24h and per refill cycle (capacity/OfferNonceUsed/opened-unsettled count; settled unlock, zero-fee no-offer/502 do not); grant landing resets counter",
     "burnBreaker": "balance<=5.0: 1 burn stops + 90min cooldown; balance>5.0: 2 burns stop run",
+    "escrowFormula": "max(0.55,min_escrow+0.02) cap 1.0; fallback min(2.02,bal-fee-tip-0.25) cheapest-first when no cheap candidate (review1 2026-12-25)",
+    "ranking": "reliability-first (recent paid, success>=0.95, load, min_escrow<=0.60 cheap, 8B allowed)",
+    "refundTipEscalation": "0.05->0.08->0.10 cap (0.15 saturates priority); timeout-unknown/Priority-too-low unthrottled",
+    "singleTurnMode": "on-demand unlock only, parallel 1, stop at cumulative minerPaid>=0.425",
     "spendMissingGrace": "clear cycle lock only settledAt>600s + 2 consecutive agent_spend_missing",
-    "viaAutoFallback": false,
+    "survivalFloor": "2*unlockCost+0.25, unlockCost=0.55+estFee+effectiveTip(~0.10@100x) (~3.93@100x); NON-unlock only",
+    "tipFlop": "effective tier from state/effective-tip.json (~0.08-0.10 @100x)",
     "txLock": "state/tx-submit.lock around refund/forceSettle/finalize submissions",
-    "refundTipEscalation": "0.05->0.08->0.10 cap (0.15 saturates priority); timeout-unknown/Priority-too-low unthrottled"
-  },
-  "refundSafety": {
-    "tipCapFlop": 0.1,
-    "tipStepsFlop": [
-      0.05,
-      0.08,
-      0.1
-    ],
-    "eraBlocks": 64,
-    "unresolvedGuard": "finalized>deathBlock(birth+64) and chainNonce==recorded, or nonce advanced; in-block-unfinalized result stays unresolved",
-    "unlockHoldWhileRefundTracked": false,
-    "effectiveTipFile": "state/effective-tip.json",
-    "confirmWaitSecs": 240,
-    "outerTimeoutSecs": 300,
-    "finalizedOnlyTrackingDelete": true,
-    "expiryPruneBasis": "getFinalizedHead() + channels.at(finalizedHash)"
-  },
-  "supplement20261225": {
-    "grantVsRefund": "daily grant detection delta>=4.0 (grant5/refill>=10); refund-sized jump 0.5-4.0 does not clear pending nonce/cycle lock; poll GRANT LANDED authoritative, resets cycle+failed-burn counter",
-    "fundPriority": "balance<15: 100% minimal unlock rolling, no multi-turn (MIN_BALANCE=15); >=15 Batch B multi-turn 100x cooperative-only + survival floor",
-    "grantLoop": "grant landing clears cycle lock + failed-burn counter before fee eval; next heartbeat (or same run) attempts next minimal unlock; no new loops/frequency"
-  },
-  "supp4": {
-    "probeOrder": "cached cap screen + pre-sort, then top40 concurrent probe; gateway-empty bypass skips supply only, never cap/cooldown; probe re-sort reliability",
-    "eraBlocks": 32,
-    "eraScope": "session submit era 32 via FLOP_ERA_BLOCKS + transaction-signer patch (tip+era); SPEND_ERA_PERIOD stock 64n (never 32n delegate collision, 256n EDF queue); refund era 64 (EDF queue; tip escalation + next-heartbeat retry on expiry)",
-    "refundFeeIncludesTip": true,
-    "capRecentHealth": "last5 >=3 cap>=1000",
-    "promptTopics": "8-topic research pool rotated per attempt",
-    "phase2Notes": "Batch B landed 2026-12-28 code+dry-run only (enabled absent): 100x gate, escrow1.0 no topUp, settle fee gate 1.5, dynamic pool, 12-turn prefill, 0-receipt handoff, maxDuration>3600 timeout exclusion",
-    "candidateFilter": "cheap escrow max(0.55,min_escrow+0.02) <= min(1.0, bal-floor-liveFee-tip); else fallback escrow <= min(2.02, bal-fee-tip-0.25) cheapest min_escrow first, never rescue (review1); unlock floor 0.25",
-    "rescueTrigger": "only when bal < 0.55+fee+tip+0.25 and mult<=35, escrow 0.52 last resort",
-    "capacityClassification": "capacity-full: 1h miner cooldown, not consecutive-failure count; counts in burn breaker + 24h failed-burn cap"
-  },
-  "review1": {
-    "date": "2026-12-25",
-    "escrowFallbackCapFlop": 2.02,
-    "escrowFallback": "only when no escrow<=1.0 candidate survives; escrow up to min(2.02, balance-fee-tip-0.25-0.02), cheapest first, projected>=0.25; FIX6 escrow>1.0+remaining<1.50 ultra-reliable gate",
-    "unlockHold": "only refund submitted this run or unresolved refund tx <1h old; tracked-but-unprofitable channel never holds (P0-1)",
-    "zeroFeeRejections": "no live signed offer / BadNonce / chain-fee refusal refund TRIED + FEE_COMMITTED_EST, no balance<10 stop (P0-2)",
-    "grantDetection": "max(BAL_AFTER-BAL_BEFORE, BAL_AFTER-PREV_BAL) >= 4.0 (P0-3)",
-    "refundSubmit": "feeCheck fee+peekTip<=balance, 1010 excluded from 6h throttle, nonce/head/tip/record inside tx lock, deathBlock never null, result recorded once inside submitTimeout (P0-4)",
-    "settledParse": "strict JSON: settled===true or settle_tx 0x or minerPaid>0 (P0-5)",
-    "multiturn": "tip from FLOP_TIP_PLANCK/effective tip in projected+survival floor; real cumulative minerPaid, no hardcoded 0.85 (P1-6.1/2)",
-    "deferred": "P1-6.3 turn>=2 cooperative close, P1-6.4 0-receipt recycle + maxDuration>3600 exclusion, P2-1 cap_history sources, P2-2 claim_direct chunked, P2-4 fee-guard env cap"
+    "unlockEscrowMinFlop": 0.55,
+    "unlockFloorFlop": 0.25,
+    "viaAutoFallback": false
   },
   "batchA": {
+    "actualOpenFee": {
+      "adopt": "actual*1.01 when fresh<600s, mult matches, ratio[0.7,1.3]; else conservative mult*0.0119; tip+0.02+0.25 floor separate",
+      "measured20261225@100x": {
+        "conservative": 1.19,
+        "forceOpen": 0.8511,
+        "openChannel": 0.9431,
+        "openChannelWithOffer": 1.1665
+      }
+    },
     "date": "2026-12-25",
+    "deferred": "Batch B/C untouched; no GitHub push",
+    "inclusionFate": "era expired/ancient birth = dead zero-fee continue next; timeout waiting for inclusion (era256 may still land) + State already discarded (journal frozen, alert log) = no cooldown/no failed-burn but STOP_SPEND=1 stop round",
     "rpcFailover": {
       "endpoints": [
         "wss://testnet.flop.network",
@@ -198,97 +57,239 @@
       "helper": "local/rpc_failover.mjs genesis-verified per endpoint, 12s timeout; wired fee_check/channel_timeout/multiturn/channel_discover/settled_reconcile chain fallback; local signing only",
       "liveTest20261225": "all 3 connect, genesis match; heads 1971287/1971300/1971308, latency 3.8s/5.6s/11.5s"
     },
-    "spreadLeaders": "miner_probe shuffles same-tier head only (FIX6: head_n>=2 shuffle head_n; <2 same (recent,reliable) band sr-0.05); fallback not shuffled; FLOP_PROBE_SEED deterministic; info-proof genesis+account_id verified",
     "samePriceFleetFilter": {
       "band": [
         0.8,
         1.25
       ],
-      "miner": "last3 same-price >=2 dropped (cap=0, open/refunded) exclude",
       "fleet": "last10 >=6 dropped exclude; fleet=gc-#.tensormesh.app / sslip same-IP / registrable domain",
+      "miner": "last3 same-price >=2 dropped (cap=0, open/refunded) exclude",
       "missingData": "pass + log, never zero pool; cap_ok unchanged fail-closed",
       "sources": "ep-trackingport top300 settled24h + vibeman-guide + hayesfloptribe ep-hayes.json (third-party candidates only, source marked, info-proof genesis+account downstream)"
     },
-    "zombie202": {
-      "rotateOnlyIf": "accepted pending >1800s AND >=5 bare HTTP 502 AND no pending/paid since streak AND balance known not increased",
-      "neverOn": "faucet_busy not-forwarded leaves bare502 unchanged, never rotates",
-      "state": "state/zombie-202.json; claim_direct emits bare502/acceptedPending flags, poll_claim decides"
-    },
+    "spreadLeaders": "miner_probe shuffles same-tier head only (FIX6: head_n>=2 shuffle head_n; <2 same (recent,reliable) band sr-0.05); fallback not shuffled; FLOP_PROBE_SEED deterministic; info-proof genesis+account_id verified",
     "unlockPrompt": "/no_think only qwen3 models; max_tokens 1024 unchanged",
-    "actualOpenFee": {
-      "measured20261225@100x": {
-        "openChannelWithOffer": 1.1665,
-        "openChannel": 0.9431,
-        "forceOpen": 0.8511,
-        "conservative": 1.19
-      },
-      "adopt": "actual*1.01 when fresh<600s, mult matches, ratio[0.7,1.3]; else conservative mult*0.0119; tip+0.02+0.25 floor separate"
-    },
-    "inclusionFate": "era expired/ancient birth = dead zero-fee continue next; timeout waiting for inclusion (era256 may still land) + State already discarded (journal frozen, alert log) = no cooldown/no failed-burn but STOP_SPEND=1 stop round",
-    "deferred": "Batch B/C untouched; no GitHub push"
+    "zombie202": {
+      "neverOn": "faucet_busy not-forwarded leaves bare502 unchanged, never rotates",
+      "rotateOnlyIf": "accepted pending >1800s AND >=5 bare HTTP 502 AND no pending/paid since streak AND balance known not increased",
+      "state": "state/zombie-202.json; claim_direct emits bare502/acceptedPending flags, poll_claim decides"
+    }
+  },
+  "capScreening": {
+    "minCap": 1000,
+    "minCapPosFraction": 0.5,
+    "minSamples": 10,
+    "recent5MinCapPos": 3,
+    "recentChannels": 30
+  },
+  "cycleLock": {
+    "balanceGteBelow": "normal rules",
+    "belowBalanceFlop": 10,
+    "failedSpendBelowBalance": "stop run; opened-unsettled waits escrow refund",
+    "minMinerPaidFlop": 0.425,
+    "resetOn": [
+      "grantLanded",
+      "agent_spend_missing after 600s grace + 2 consecutive",
+      "48h expiry"
+    ],
+    "timeoutHours": 48
+  },
+  "estOpenFeePerMultiplierX": 0.0119,
+  "faucet": {
+    "agentGrantFlop": 5,
+    "cap24hFlop": 100,
+    "minRefillSpendFlop": 0.425,
+    "refillFlop": 10
   },
   "fix6": {
     "date": "2026-12-25",
-    "inclusionFateSplit": "era expired/ancient birth = dead zero-fee continue next; timeout waiting for inclusion (era256 may still land) + State already discarded (journal frozen, alert log) = no cooldown/no failed-burn but STOP_SPEND=1 stop round",
     "escrowCaps": "cheap_cap=min(1.0,bal-reserve-fee-tip-0.02); fallback_cap=min(2.02,bal-fee-tip-0.25-0.02) aligned with PROJECTED 0.02 buffer",
     "fallbackReliabilityGate": "escrow>1.0 and remaining<1.50 (cannot pay ~1.49 100x refund fee) requires recent<=30m AND success24h>=0.95 AND capPos5>=4, incl starter lane; else excluded",
-    "zombie202": "faucet_busy leaves bare502 unchanged; only acceptedPending/pending/paid clear; live check_balance refresh before rotation when age>1800+bare502>=5; claim_direct zombieFlags uses parsed.httpStatus ?? res.statusCode",
-    "spreadLeaders": "same-tier only: head_n>=2 shuffle head_n; head_n<2 extend only same (recent,reliable) band sr>=head0.sr-0.05 ready non-fallback; never max(head_n,8)",
     "fleetKey": "shared tunnel domains (trycloudflare/duckdns/runpod/ngrok-free/serveo/loca.lt/lhr.life) return None; numbered prefix m51.flopmesh.com -> m#.flopmesh.com; daily+cap_history identical",
+    "hayesModelCheck": "2026-12-25 live: ep-hayes model values 500/500 exactly match gateway canonical_slug set; genesis matches",
+    "inclusionFateSplit": "era expired/ancient birth = dead zero-fee continue next; timeout waiting for inclusion (era256 may still land) + State already discarded (journal frozen, alert log) = no cooldown/no failed-burn but STOP_SPEND=1 stop round",
     "noThink": "/no_think only when model contains qwen3 (case-insensitive)",
-    "hayesModelCheck": "2026-12-25 live: ep-hayes model values 500/500 exactly match gateway canonical_slug set; genesis matches"
+    "spreadLeaders": "same-tier only: head_n>=2 shuffle head_n; head_n<2 extend only same (recent,reliable) band sr>=head0.sr-0.05 ready non-fallback; never max(head_n,8)",
+    "zombie202": "faucet_busy leaves bare502 unchanged; only acceptedPending/pending/paid clear; live check_balance refresh before rotation when age>1800+bare502>=5; claim_direct zombieFlags uses parsed.httpStatus ?? res.statusCode"
   },
+  "hardReserveFlop": 1.5,
+  "kiyoIndex": {
+    "cacheTtlSeconds": 600,
+    "feeHistoryFile": "state/fee-multiplier-history.jsonl",
+    "minNOpen": 5,
+    "role": "sort overlay only; cap/offer/probe authoritative; endpoints never used",
+    "staleAfterSeconds": 1800,
+    "vsCap": 2.5,
+    "vsFactorBase": 0.8,
+    "vsFactorSlope": 0.2
+  },
+  "leakFix20261228": {
+    "channelDiscoverFallback": "only when flopscan unavailable/timeout (8s): RPC ForceOpenRequested/ChannelOpened event scan, window 600 blocks (measured ~112s, bounded); incomplete scan keeps last-balance for next-heartbeat rescan",
+    "channelDiscoverOuterTimeoutSecs": 180,
+    "channelDiscoverPrimary": "flopscan compute-channels?agent=<addr>&limit=20 open/pendingAck candidates, each verified on chain at getFinalizedHead via rpc_failover computeChannel.channels.at(finHash,id) (agent+state), openedAtMs from opened-block timestamp; recency guard openedBlock within 1800 of finalized head (ancient index opens logged, never tracked, no late-burn for stale channels); measured ~4s internal",
+    "channelDiscoverRecentBlocks": 1800,
+    "channelDiscoverWindowBlocks": 600,
+    "channelDiscoverWindowCapBlocks": 7200,
+    "date": "2026-12-28",
+    "grantBaseline": "poll check_balance ratchets baseline on drops and <4.0 increases, freezes on >=4.0 jump until verified; daily resets baseline to measured closing balance each heartbeat",
+    "grantClearing": "top-fee-unlock/cycle-lock/settled-since-grant clear and GRANT LANDED report ONLY on measured balance jump>=4.0 vs recorded baseline (state/grant-accounting.json) + txHash not already verified; duplicate/delayed HTTP200 keeps counters/locks, no new-grant report; pending tx re-asked same nonce, after >=3 sightings or >=90s without jump recorded verified-without-clearing and fresh nonce minted for claiming progression (fail closed on counters); daily jump>=4.0 remains sole basis there, records/dedups fresh txHash, same jump already cleared by poll since prev closing does not clear twice (jump>=14 may be a second grant)",
+    "lateOpenBurn": "next heartbeat PREV_BAL-BAL_AFTER>0.3 + settled_reconcile always runs (added=N result line) + channel_discover new untracked open: no new settled => exactly 1 failed-burn per channelId, persistent dedup state/late-open-burns.json (accounted/pendingCandidates/records); incomplete scan defers with pending candidates; burn already recorded at/after openedAtMs matched one-to-one, no double-count; new settled accumulated => no burn",
+    "timeoutKilledSession": "classify reads session-$idx.rc; rc 124/137/143 + no settled evidence never falls through to no-channel/zero-fee rotation: live balance drop>=0.5 vs pre-open (or unreadable) = opened-unsettled failed-burn + channel_discover dual-track + STOP_SPEND=1; drop<0.5 = no burn/cooldown, STOP_SPEND wait reconcile; settled evidence = normal settled path, no double-count"
+  },
+  "multiTurn": {
+    "escrowFlop": 1.0,
+    "escrowWindow": "dynamic per miner: windowBlocks<=ESCROW/(reservedRate*unconsentedReservationTariff) so bare-open floor rate*window*tariff<=1.0 FLOP (1e18 planck); desired 3600s min 1800s, rate too high skipped pre-open zero burn; minOfferWindowSeconds 1200",
+    "feeGateX": 100,
+    "maxFeeMultiplierRaw": "100n*10n**18n",
+    "maxTokens": 256,
+    "minBalanceToOpen": 15,
+    "minRate": 4000,
+    "parallelRamp": [
+      1,
+      2
+    ],
+    "pool": {
+      "capMin": 4000,
+      "coopRateMin": 0.8,
+      "flopscanCacheHours": 1,
+      "kiyo": "sort-only, never eligibility gate",
+      "minEscrowMax": 1.0,
+      "model": "qwen/qwen3-14b",
+      "nonSslip": true,
+      "rank": "freePlaces>=3, subset coop, kiyoSuccess sort-only, typicalGn/cap; operator cap + same-tier shuffle; beforeSpend readMinerCapacity at best block",
+      "sources": "operator tables + hayes + ep-trackingport.json (min_escrow unknown rows need escrow~1.0 subset proof n>=5 rate>=0.85)",
+      "subsetEscrowBand": [
+        0.9,
+        1.2
+      ],
+      "subsetMinClosed": 5,
+      "subsetRateMin": 0.85
+    },
+    "prefill": {
+      "contextMarginTokens": 1500,
+      "corpora": 24,
+      "corpusChars": "~48k assembled (~12k tokens) rotating real long texts",
+      "slowTurnSecs": 150
+    },
+    "rampSettledPaidRequired": 2,
+    "rampVoucherIncreaseRequired": 2,
+    "settleFeeGateFlop": 1.5,
+    "settleMode": "cooperative only; forceSettle phase gate force+finalize>1.5, finalize phase gate finalize alone>1.5, never auto-submit",
+    "topUp": "forbidden (max=min=budget=1.0, beforeSpend refuses topUp)",
+    "turns": 13,
+    "warmupMaxTokens": 64,
+    "windowSeconds": 3600
+  },
+  "note": "Single source for numeric rules. Scripts do NOT read this yet (conservative); check_config.sh lints script constants against it. Change here + scripts together, then run check_config.sh and self_test.sh.",
   "outcomeUnknown": {
     "date": "2026-12-27",
     "rule": "outcome unknown + unsettled: live balance recheck; drop vs pre-open <0.5 = no failed-burn, no miner cooldown, STOP_SPEND stop round, prune timeout tracking; drop>=0.5 (or balance unreadable) = record failed-burn + cooldown + timeout tracking"
   },
-  "rpc420": {
-    "date": "2026-12-27",
-    "sessionRpc": "fee_check publishes genesis-verified healthy endpoint to state/rpc-endpoint.json; daily_run passes --rpc <endpoint> to flop session run when fresh<1800s and endpoint in allowlist (primary/publicnode/rubynodes); stale/missing = stock primary",
-    "watchTransactionMs": 420000,
-    "watchRule": "SDK watchTransaction default 120s->420s via apply_sdk_timeout_patch.sh (era 256 alignment; 100x queue >120s caused 4 no-charge outcome unknowns)",
-    "causeLogging": "direct-session open catch logs [flop-cause] code/status/txHash/message to stderr (session-*.err) and appends to error message; no bare outcome unknown",
-    "outerTimeoutSecs": 1080,
-    "outerRule": "daily_run session timeout -k 30 660 -> 1080 (420s inclusion + 300-450s inference/settle must not be self-killed mid-settlement)",
-    "lateReconcile": "balance drop>0.3 vs PREV_BAL triggers channel_discover scan regardless of open-channels.txt non-empty (late-landing untracked channel beside a tracked one was invisible); discover dedups tracked ids"
-  },
-  "audit7": {
-    "date": "2026-12-27",
-    "causePriority": "known non-open cause (MinerCapacityFullyReserved/TooManyCapacityReservations/OfferNonceUsed/no live signed offer/BadNonce/Priority is too low/Transaction is outdated/era expired|exhausted/ancient birth/State already discarded) + no settled/minerPaid -> skip channel-opened branch, prune expectedId from open-channels.txt, precise classification below",
-    "lateSettledReconcile": {
-      "trigger": "balance drop>0.3 vs PREV_BAL and no settled-since-grant",
-      "windowMinutes": 20,
-      "needMinerPaidFlop": 0.425,
-      "primary": "flopscan /api/compute-channels?agent=&limit=10 PAID settled minerPaid>0 (verified live 2026-12-27 HTTP 200)",
-      "fallback": "chain computeChannel.Settled events (no agent field) intersect ChannelOpened/ForceOpenRequested agent==us + tracked open-channels ids",
-      "dedup": "channel id in cycle-lock.json reconciledChannelIds; normal settle path records its id too",
-      "bothSourcesFail": "exit 3, keep last-balance, rescan next heartbeat",
-      "helper": "local/settled_reconcile.mjs"
-    },
-    "exceptionConsumeOnResult": "unlock-exception-once armed at fee-check (UNLOCK_EXCEPTION=1), file removed only on settled/real burn/outcome unknown/inclusion-fate stop/failed attempt; zero-fee rotate + guard-blocked runs keep it",
-    "burnLimitLastQuota": "TOP_FEE_UNLOCK and attempts remaining<=1 -> BURN_LIMIT=1 even balance>5.0; 90min burn cooldown only when balance<=5.0 (LOW_BAL_BURN)",
-    "codeRepoFiles": "local/ip_cooldown.py + local/channel_discover.mjs + local/settled_reconcile.mjs prepared in gh-code-push (sanitize-checked, no address/secrets/ports)",
-    "hookWhitelist": "sdk timeout.*patch (already present|applied) wildcard in flop-heartbeat-shadow; multiturn hook has no sdk pattern",
-    "chunkedGuard": "claim_direct.mjs chunked parse breaks on i<0 || !Number.isFinite(n) || n<=0",
-    "promptSync": "scheme-prompt-v30-github.md: shared-tunnel fleet note, cause priority, exception-on-result + late settled reconcile"
-  },
   "p0Era20261227": {
     "rootCause": "session run via watchTransaction->transaction-signer signAndSend bypassed signMortal tip/era patch: tip0+era512 never packs at 100x",
-    "txSignerPatch": "signAndSend reads FLOP_TIP_PLANCK+FLOP_ERA_BLOCKS(default32)",
     "spendEra": "64n stock",
-    "tipDefaultNoEvidence": "mult>=70 -> 0.10"
+    "tipDefaultNoEvidence": "mult>=70 -> 0.10",
+    "txSignerPatch": "signAndSend reads FLOP_TIP_PLANCK+FLOP_ERA_BLOCKS(default32)"
   },
-  "leakFix20261228": {
-    "date": "2026-12-28",
-    "timeoutKilledSession": "classify reads session-$idx.rc; rc 124/137/143 + no settled evidence never falls through to no-channel/zero-fee rotation: live balance drop>=0.5 vs pre-open (or unreadable) = opened-unsettled failed-burn + channel_discover dual-track + STOP_SPEND=1; drop<0.5 = no burn/cooldown, STOP_SPEND wait reconcile; settled evidence = normal settled path, no double-count",
-    "grantClearing": "top-fee-unlock/cycle-lock/settled-since-grant clear and GRANT LANDED report ONLY on measured balance jump>=4.0 vs recorded baseline (state/grant-accounting.json) + txHash not already verified; duplicate/delayed HTTP200 keeps counters/locks, no new-grant report; pending tx re-asked same nonce, after >=3 sightings or >=90s without jump recorded verified-without-clearing and fresh nonce minted for claiming progression (fail closed on counters); daily jump>=4.0 remains sole basis there, records/dedups fresh txHash, same jump already cleared by poll since prev closing does not clear twice (jump>=14 may be a second grant)",
-    "grantBaseline": "poll check_balance ratchets baseline on drops and <4.0 increases, freezes on >=4.0 jump until verified; daily resets baseline to measured closing balance each heartbeat",
-    "lateOpenBurn": "next heartbeat PREV_BAL-BAL_AFTER>0.3 + settled_reconcile always runs (added=N result line) + channel_discover new untracked open: no new settled => exactly 1 failed-burn per channelId, persistent dedup state/late-open-burns.json (accounted/pendingCandidates/records); incomplete scan defers with pending candidates; burn already recorded at/after openedAtMs matched one-to-one, no double-count; new settled accumulated => no burn",
-    "channelDiscoverWindowBlocks": 600,
-    "channelDiscoverWindowCapBlocks": 7200,
-    "channelDiscoverOuterTimeoutSecs": 180,
-    "channelDiscoverPrimary": "flopscan compute-channels?agent=<addr>&limit=20 open/pendingAck candidates, each verified on chain at getFinalizedHead via rpc_failover computeChannel.channels.at(finHash,id) (agent+state), openedAtMs from opened-block timestamp; recency guard openedBlock within 1800 of finalized head (ancient index opens logged, never tracked, no late-burn for stale channels); measured ~4s internal",
-    "channelDiscoverFallback": "only when flopscan unavailable/timeout (8s): RPC ForceOpenRequested/ChannelOpened event scan, window 600 blocks (measured ~112s, bounded); incomplete scan keeps last-balance for next-heartbeat rescan",
-    "channelDiscoverRecentBlocks": 1800
+  "refund": {
+    "deadlockException": "balance below open threshold + refill locked refunds when fee+tip < escrow (tip included, supp4)",
+    "lowBalanceExceptionBelowFlop": 1.5,
+    "lowBalanceExceptionRequiresNetPositive": true,
+    "maxFeeEscrowFraction": 0.5
+  },
+  "refundSafety": {
+    "confirmWaitSecs": 240,
+    "effectiveTipFile": "state/effective-tip.json",
+    "eraBlocks": 64,
+    "expiryPruneBasis": "getFinalizedHead() + channels.at(finalizedHash)",
+    "finalizedOnlyTrackingDelete": true,
+    "outerTimeoutSecs": 300,
+    "tipCapFlop": 0.1,
+    "tipStepsFlop": [
+      0.05,
+      0.08,
+      0.1
+    ],
+    "unlockHoldWhileRefundTracked": false,
+    "unresolvedGuard": "finalized>deathBlock(birth+64) and chainNonce==recorded, or nonce advanced; in-block-unfinalized result stays unresolved"
+  },
+  "rescueMode": {
+    "escrowFlop": 0.52,
+    "feeGateX": 35,
+    "maxAttempts": 1,
+    "minerMinEscrowMaxFlop": 0.52,
+    "parallel": 1,
+    "projectedFloorFlop": 0.25,
+    "requiresNoTrackedOpenChannel": true,
+    "requiresRefillLocked": true,
+    "reserveTemporarilyFeeOnly": false
+  },
+  "reserveBufferFlop": 0.02,
+  "review1": {
+    "date": "2026-12-25",
+    "deferred": "P1-6.3 turn>=2 cooperative close, P1-6.4 0-receipt recycle + maxDuration>3600 exclusion, P2-1 cap_history sources, P2-2 claim_direct chunked, P2-4 fee-guard env cap",
+    "escrowFallback": "only when no escrow<=1.0 candidate survives; escrow up to min(2.02, balance-fee-tip-0.25-0.02), cheapest first, projected>=0.25; FIX6 escrow>1.0+remaining<1.50 ultra-reliable gate",
+    "escrowFallbackCapFlop": 2.02,
+    "grantDetection": "max(BAL_AFTER-BAL_BEFORE, BAL_AFTER-PREV_BAL) >= 4.0 (P0-3)",
+    "multiturn": "tip from FLOP_TIP_PLANCK/effective tip in projected+survival floor; real cumulative minerPaid, no hardcoded 0.85 (P1-6.1/2)",
+    "refundSubmit": "feeCheck fee+peekTip<=balance, 1010 excluded from 6h throttle, nonce/head/tip/record inside tx lock, deathBlock never null, result recorded once inside submitTimeout (P0-4)",
+    "settledParse": "strict JSON: settled===true or settle_tx 0x or minerPaid>0 (P0-5)",
+    "unlockHold": "only refund submitted this run or unresolved refund tx <1h old; tracked-but-unprofitable channel never holds (P0-1)",
+    "zeroFeeRejections": "no live signed offer / BadNonce / chain-fee refusal refund TRIED + FEE_COMMITTED_EST, no balance<10 stop (P0-2)"
+  },
+  "rpc420": {
+    "causeLogging": "direct-session open catch logs [flop-cause] code/status/txHash/message to stderr (session-*.err) and appends to error message; no bare outcome unknown",
+    "date": "2026-12-27",
+    "lateReconcile": "balance drop>0.3 vs PREV_BAL triggers channel_discover scan regardless of open-channels.txt non-empty (late-landing untracked channel beside a tracked one was invisible); discover dedups tracked ids",
+    "outerRule": "daily_run session timeout -k 30 660 -> 1080 (420s inclusion + 300-450s inference/settle must not be self-killed mid-settlement)",
+    "outerTimeoutSecs": 1080,
+    "sessionRpc": "fee_check publishes genesis-verified healthy endpoint to state/rpc-endpoint.json; daily_run passes --rpc <endpoint> to flop session run when fresh<1800s and endpoint in allowlist (primary/publicnode/rubynodes); stale/missing = stock primary",
+    "watchRule": "SDK watchTransaction default 120s->420s via apply_sdk_timeout_patch.sh (era 256 alignment; 100x queue >120s caused 4 no-charge outcome unknowns)",
+    "watchTransactionMs": 420000
+  },
+  "singleTurn": {
+    "committedCapFractionAtBalanceGte50": 0.5,
+    "escrowFlop": "dynamic max(0.55,min_escrow+0.02) cap 1.0; escrow fallback cap 2.02 when no <=1.0 candidate (review1)",
+    "feeGateX": 70,
+    "lowBalanceSingleSessionBelow": 10,
+    "maxAttempts": 10,
+    "mode": "unlock-only",
+    "parallelBase": 1,
+    "parallelWhileMultiturn": 1
+  },
+  "supp4": {
+    "candidateFilter": "cheap escrow max(0.55,min_escrow+0.02) <= min(1.0, bal-floor-liveFee-tip); else fallback escrow <= min(2.02, bal-fee-tip-0.25) cheapest min_escrow first, never rescue (review1); unlock floor 0.25",
+    "capRecentHealth": "last5 >=3 cap>=1000",
+    "capacityClassification": "capacity-full: 1h miner cooldown, not consecutive-failure count; counts in burn breaker + 24h failed-burn cap",
+    "eraBlocks": 32,
+    "eraScope": "session submit era 32 via FLOP_ERA_BLOCKS + transaction-signer patch (tip+era); SPEND_ERA_PERIOD stock 64n (never 32n delegate collision, 256n EDF queue); refund era 64 (EDF queue; tip escalation + next-heartbeat retry on expiry)",
+    "phase2Notes": "Batch B landed 2026-12-28 code+dry-run only (enabled absent): 100x gate, escrow1.0 no topUp, settle fee gate 1.5, dynamic pool, 12-turn prefill, 0-receipt handoff, maxDuration>3600 timeout exclusion",
+    "probeOrder": "cached cap screen + pre-sort, then top40 concurrent probe; gateway-empty bypass skips supply only, never cap/cooldown; probe re-sort reliability",
+    "promptTopics": "8-topic research pool rotated per attempt",
+    "refundFeeIncludesTip": true,
+    "rescueTrigger": "only when bal < 0.55+fee+tip+0.25 and mult<=35, escrow 0.52 last resort"
+  },
+  "supplement20261225": {
+    "fundPriority": "balance<15: 100% minimal unlock rolling, no multi-turn (MIN_BALANCE=15); >=15 Batch B multi-turn 100x cooperative-only + survival floor",
+    "grantLoop": "grant landing clears cycle lock + failed-burn counter before fee eval; next heartbeat (or same run) attempts next minimal unlock; no new loops/frequency",
+    "grantVsRefund": "daily grant detection delta>=4.0 (grant5/refill>=10); refund-sized jump 0.5-4.0 does not clear pending nonce/cycle lock; poll GRANT LANDED authoritative, resets cycle+failed-burn counter"
+  },
+  "topFeeUnlock": {
+    "afterHoursAboveGate": 0,
+    "escrowFlop": "dynamic",
+    "gateX": 70,
+    "grantLandingResetsCounter": true,
+    "maxFailedBurnsPer24h": 2,
+    "maxFailedBurnsPerCycle": 2,
+    "note": "supplement 2026-12-25: cap counts FAILED burns only; settled unlock free; grant resets; else 100x caps claiming 20/day",
+    "parallel": 1,
+    "settledUnlockCounts": false,
+    "targetChannels": 1
+  },
+  "updated": "2026-12-28",
+  "version": 2,
+  "voucher": {
+    "gnCoefficient": 2e-08,
+    "mintFormula": "min(escrow, G_n * 2e-8)"
   }
 }

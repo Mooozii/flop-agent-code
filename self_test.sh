@@ -280,6 +280,11 @@ def pool_gate(coop, closed, subset, subset_n, kiyo, kiyo_n, min_escrow=1.0):
     return True
 def settle_gate_phase(phase, force_fee, finalize_fee):
     return (finalize_fee if phase == 'finalize' else force_fee + finalize_fee) <= 1.5
+def escrow_window_mirror(rate, tariff=41335978835, escrow=10**18, desired=3600, minimum=1800):
+    max_blocks = escrow // (rate * tariff)
+    window = min(desired, max_blocks)
+    if window < minimum: return None
+    return (window, rate * window * tariff <= escrow)
 cases = [
     ('bal5 @70x single opens (newcomer grant)', single_open(5, 70), True),
     ('bal3.3 @70x single holds', single_open(3.3, 70), False),
@@ -552,6 +557,10 @@ cases = [
     ('discover recent boundary', discover_recent(2105581-1800, 2105581), True),
     ('discover fallback cap 7200 unchanged', discover_window('99999'), 7200),
     ('discover fallback floor 100', discover_window('10'), 100),
+    ('escrow window rate9528 floor<=1.0', escrow_window_mirror(9528), (2539, True)),
+    ('escrow window rate4864 desired3600', escrow_window_mirror(4864), (3600, True)),
+    ('escrow window rate18208 too high skip', escrow_window_mirror(18208), None),
+    ('escrow window old14400 rate9528 exceeds', 9528*14400*41335978835 > 10**18, True),
 
 ]
 bad = 0

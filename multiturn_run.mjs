@@ -27,7 +27,8 @@ const cc = sdk.computeChannel;
 const BASE = "/home/hatch/workspace/flop-testnet";
 const MT = `${BASE}/state/multiturn`;
 const MODEL = "qwen/qwen3-14b";
-const ESCROW = 1_000_000_000_000_000_000n;
+const ESCROW = 1_000_000_000_000_000_000n; // exactly 1.0 FLOP in planck
+const MT_WINDOW_DESIRED_SECS = 3600, MT_WINDOW_MIN_SECS = 1800;
 const TURNS = 13; // Turn0 warmup + Turn1 corpus + Turns2-12 follow-ups
 const FEE_GATE_X = 100, MIN_BALANCE = 15;
 const SETTLE_FEE_GATE = 1.5; // forceSettle+finalize paymentInfo sum cap
@@ -177,6 +178,43 @@ const poolRow = (c) => ({
   kiyoSuccess: c.kiyoSuccess, kiyoN: c.kiyoN, typicalGn: c.typicalGn, minEscrow: c.minEscrow, source: c.source, catalogAdmitted: c.catalogAdmitted ?? null, gateReasons: c.gateReasons,
 });
 
+// Bare-open escrow floor (SDK planPurchase, no signed offer):
+//   floor = reservedRate * windowBlocks * unconsentedReservationTariff
+// At windowSeconds=14400 (blockMs=1000 => 14400 blocks) that floor was
+// 2.7-5.7 FLOP for pool miners, so every open died pre-signing with
+// "opening escrow ... exceeds maxChannelPlanck" (zero burn, but no
+// channel ever opened). ESCROW itself was already exactly 1e18.
+// Fix: size the window per miner from live chain constants so the
+// bare floor can never exceed ESCROW: windowBlocks <=
+// ESCROW/(rate*tariff). Signed-offer opens use minEscrow<=ESCROW and
+// are unaffected. Rate too high to fit MT_WINDOW_MIN_SECS => skip the
+// candidate pre-open, zero burn, next miner.
+async function escrowWindowPlan(api, miner, fallbackRate) {
+  const finHash = await api.rpc.chain.getFinalizedHead();
+  const at = await api.at(finHash);
+  const tariff = BigInt(at.consts.computeChannel.unconsentedReservationTariff.toString());
+  const maxUnconsentedBlocks = BigInt(at.consts.computeChannel.maxUnconsentedSessionBlocks.toString());
+  const blockMs = BigInt(at.consts.babe.expectedBlockTime.toString());
+  let rate = null;
+  try {
+    const capacity = await cc.readMinerCapacity(api, miner, finHash);
+    if (capacity) rate = capacity.rate < capacity.cap ? capacity.rate : capacity.cap;
+  } catch {}
+  if (!rate || rate <= 0n) rate = fallbackRate ? BigInt(Math.floor(fallbackRate)) : null;
+  if (!rate || rate <= 0n || tariff <= 0n) throw new Error("escrow window: no live rate/tariff to size bare-open floor");
+  const maxBlocksByEscrow = ESCROW / (rate * tariff);
+  const desiredBlocks = (BigInt(MT_WINDOW_DESIRED_SECS) * 1000n + blockMs - 1n) / blockMs;
+  let windowBlocks = desiredBlocks;
+  if (windowBlocks > maxUnconsentedBlocks) windowBlocks = maxUnconsentedBlocks;
+  if (windowBlocks > maxBlocksByEscrow) windowBlocks = maxBlocksByEscrow;
+  const windowSeconds = Number(windowBlocks * blockMs / 1000n);
+  const floorPlanck = rate * windowBlocks * tariff;
+  const plan = { miner, rate: rate.toString(), tariff: tariff.toString(), windowBlocks: windowBlocks.toString(), windowSeconds, floorPlanck: floorPlanck.toString(), escrowPlanck: ESCROW.toString() };
+  if (floorPlanck > ESCROW) throw new Error(`escrow window floor ${floorPlanck} exceeds ESCROW ${ESCROW}`);
+  if (windowSeconds < MT_WINDOW_MIN_SECS) throw new Error(`escrow window ${windowSeconds}s < ${MT_WINDOW_MIN_SECS}s at rate ${rate} (bare floor would exceed escrow 1.0); skipping miner`);
+  return plan;
+}
+
 // ---------- --check / --dry-run ----------
 async function check(dry) {
   if (!dry && !existsSync(`${MT}/enabled`)) { log({ event: "check_skip", reason: "multiturn not enabled (no state/multiturn/enabled)" }); return; }
@@ -198,7 +236,13 @@ async function check(dry) {
     if (act >= lim) { log({ event: "check_skip", reason: `slots full ${act}/${lim}` }); return; }
     if (!pool.length) { log({ event: "check_skip", reason: "dynamic pool empty after hard gates (see pool_near_miss_top10)" }); return; }
     log({ event: "check_ok", miner: pool[0].miner, endpoint: pool[0].endpoint, cap: pool[0].cap, operator: pool[0].operator });
-    if (dry) { log({ event: "dry_run_no_launch" }); return; }
+    if (dry) {
+      for (const c of pool.slice(0, 3)) {
+        try { log({ event: "escrow_plan_dry_run", ...(await escrowWindowPlan(api, c.miner, c.cap)) }); }
+        catch (e) { log({ event: "escrow_plan_dry_run_skip", miner: c.miner, error: String(e.message || e).slice(0, 300) }); }
+      }
+      log({ event: "dry_run_no_launch" }); return;
+    }
     const id = `mt-${Date.now()}`;
     const rec = { id, channelId: null, miner: pool[0].miner, endpoint: pool[0].endpoint, status: "running", startedAt: new Date().toISOString(), turnsDone: 0, totalGn: "0", journalDir: `${MT}/journal-${id}`, pid: null, voucherBefore: await voucherBalance(api, pair.address) };
     const all = channels(); all.push(rec); saveChannels(all);
@@ -296,7 +340,8 @@ async function session(id) {
     const corpus = nextCorpus();
     rec.corpus = corpus.title; save();
     let lastErr = null;
-    for (let attempt = 1; attempt <= Math.min(3, candidates.length); attempt++) {
+    // pre-open skips (catalog/escrow-window) are zero-burn, up to 6 candidates
+    for (let attempt = 1; attempt <= Math.min(6, candidates.length); attempt++) {
       if (attempt > 1) {
         const f2 = await chainFacts(api, pair.address);
         setTipEnv(f2.multX);
@@ -324,10 +369,12 @@ async function session(id) {
         const tapi = tippedApi(api, f.multX);
         const submitter = new cc.FlopChainSubmitter(tapi, client.signer, true);
         const worst = (envelope) => cc.worstCaseTurnGn(model.price, model.contextLength, envelope);
+        const escrowPlan = await escrowWindowPlan(api, miner, candidates[attempt - 1].cap);
+        log({ event: "escrow_plan", id, attempt, ...escrowPlan });
         sess = await cc.LongSession.open({
           api: tapi, submitter, journal, miner, endpoint, modelIdentity: identity,
           fetchImpl: minerFetch(endpoint),
-          windowSeconds: 14400, minOfferWindowSeconds: 7200, maxLockSeconds: 28800,
+          windowSeconds: escrowPlan.windowSeconds, minOfferWindowSeconds: Math.min(1200, escrowPlan.windowSeconds), maxLockSeconds: Math.max(7200, escrowPlan.windowSeconds),
           maxChannelPlanck: ESCROW, minChannelPlanck: ESCROW, topUpPlanck: ESCROW,
           budgetPlanck: ESCROW, maxFeeMultiplierRaw: 100n * 10n ** 18n,
           maxTurns: TURNS, worstCaseTurnGn: worst, turnTimeoutSeconds: 600,
@@ -425,7 +472,7 @@ async function session(id) {
         // against our own pid (LongSession.open acquired it, turn
         // threw before any channel existed).
         if (journal) await journal.release().catch(() => {});
-        // next candidate, max 3 attempts
+        // next candidate, max 6 attempts
       }
     }
     rec.status = "failed_preopen"; rec.note = String(lastErr?.message || lastErr).slice(0, 300); save();
