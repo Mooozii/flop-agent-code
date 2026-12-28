@@ -100,7 +100,13 @@ function tippedApi(api, multX) {
         return new Proxy(tx, { get(tt, p) { const s = Reflect.get(tt, p, tt); return s && typeof s === "object" ? wrapSection(s) : s; } });
       }
       const v = Reflect.get(t, prop, t);
-      return typeof v === "function" ? v.bind(t) : v;
+      if (typeof v !== "function") return v;
+      // api.rpc / api.tx are functions carrying section props
+      // (rpc.chain, rpc.state, ...); a bare bind() drops them and
+      // SDK finalizedView() dies on api.rpc.chain.getFinalizedHead.
+      const bound = v.bind(t);
+      for (const k of Object.keys(v)) bound[k] = v[k];
+      return bound;
     },
   });
 }
@@ -168,7 +174,7 @@ function activeCount() {
 const poolRow = (c) => ({
   miner: c.miner, operator: c.operator, endpoint: c.endpoint, cap: c.cap, freePlaces: c.freePlaces,
   coopRate: c.coopRate, closed: c.closed, subsetRate: c.subsetRate, subsetClosed: c.subsetClosed,
-  kiyoSuccess: c.kiyoSuccess, kiyoN: c.kiyoN, typicalGn: c.typicalGn, minEscrow: c.minEscrow, source: c.source, gateReasons: c.gateReasons,
+  kiyoSuccess: c.kiyoSuccess, kiyoN: c.kiyoN, typicalGn: c.typicalGn, minEscrow: c.minEscrow, source: c.source, catalogAdmitted: c.catalogAdmitted ?? null, gateReasons: c.gateReasons,
 });
 
 // ---------- --check / --dry-run ----------
@@ -276,15 +282,16 @@ async function session(id) {
     if (f.multX > FEE_GATE_X) { rec.status = "failed_preopen"; rec.note = `fee gate ${f.multX}x`; save(); return; }
     if (f.balance < MIN_BALANCE) { rec.status = "failed_preopen"; rec.note = `balance ${f.balance} <${MIN_BALANCE}`; save(); return; }
     if (!reserveOk(f)) { rec.status = "failed_preopen"; rec.note = `survival floor ${survivalFloor(f).toFixed(4)} would break`; save(); return; }
-    const catalog = await cc.fetchCatalog("https://gateway.testnet.flop.network", fetch);
-    const entry = catalog.find((c) => c.id === MODEL);
-    if (!entry) throw new Error("model not in catalog");
-    const maxModelLen = entry.contextLength || entry.max_model_len || 40960;
     const { pool } = await buildPool({ log, exclude: new Set() });
+    // Candidates come only from the gated pool (live-catalog
+    // admission checked there); never fall back to the recorded
+    // miner unchecked. Recorded miner first only if still gated.
     const recEntry = rec.miner ? pool.find((c) => c.miner === rec.miner) : null;
-    const candidates = rec.miner
-      ? [recEntry || { miner: rec.miner, endpoint: rec.endpoint }, ...pool.filter((c) => c.miner !== rec.miner)]
-      : pool;
+    const candidates = recEntry ? [recEntry, ...pool.filter((c) => c.miner !== rec.miner)] : pool;
+    const catalog0 = await cc.fetchCatalog("https://gateway.testnet.flop.network", fetch);
+    const entry0 = catalog0.find((c) => c.id === MODEL);
+    if (!entry0) throw new Error("model not in catalog");
+    const maxModelLen = entry0.contextLength || entry0.max_model_len || 40960;
     if (!candidates.length) { rec.status = "failed_preopen"; rec.note = "dynamic pool empty"; save(); return; }
     const corpus = nextCorpus();
     rec.corpus = corpus.title; save();
@@ -299,7 +306,13 @@ async function session(id) {
       rec.miner = miner; rec.endpoint = endpoint; save();
       let sess = null;
       try {
-        const model = cc.directModelFromCatalog(entry, miner);
+        // Price rows expire ~2min and admission churns: refetch the
+        // live catalog per attempt and enforce the effective
+        // window; non-admitted => throw pre-open, zero burn, next.
+        const catalog = await cc.fetchCatalog("https://gateway.testnet.flop.network", fetch);
+        const entry = catalog.find((c) => c.id === MODEL);
+        if (!entry) throw new Error("model not in catalog");
+        const model = cc.directModelFromCatalog(entry, miner, Date.now());
         const head = await api.rpc.chain.getFinalizedHead();
         const at = await api.at(head);
         const PRECISIONS = ["FP32", "FP16", "BF16", "INT8", "INT4", "Mixed"];

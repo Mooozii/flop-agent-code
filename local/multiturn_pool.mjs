@@ -7,7 +7,10 @@
 // overall coop rate >=0.80; escrow [0.9,1.2] subset coop >=0.85 when
 // >=5 closed subset samples. Kiyo is sort-only (unofficial index
 // changes order, never eligibility); qualification gates are flopscan
-// coop + subset + cap + info-proof + non-rejecting only.
+// coop + subset + cap + info-proof + non-rejecting + live-catalog
+// admission (exactly one effective price_sources row for the miner
+// on qwen/qwen3-14b; directModelFromCatalog refuses otherwise, so
+// non-admitted candidates must never be selected).
 // rejecting fleets excluded (same-price dropped: miner last3>=2 or
 // fleet last10>=6, same rule as daily_run price_ok).
 // Ranking: freePlaces>=3 first, subset coop, kiyoSuccess (sort-only),
@@ -239,6 +242,34 @@ function rejecting(hist, c, escrow = 1.0) {
   return null;
 }
 
+// Live catalog admission: gateway /v1/models x-flop.price_sources
+// must carry exactly one currently-effective row per miner (same
+// rule as SDK directModelFromCatalog). Rows rotate on ~2min
+// expiry, so fetch fresh at gate time, never cache. Fetch failure
+// fails closed (empty set): selecting a non-admitted miner only
+// burns attempts pre-open.
+async function catalogAdmitted(log) {
+  try {
+    const r = await fetch("https://gateway.testnet.flop.network/v1/models", { signal: AbortSignal.timeout(20000), headers: { "user-agent": FLOPSCAN_UA } });
+    if (!r.ok) throw new Error(`catalog HTTP ${r.status}`);
+    const body = await r.json();
+    const entry = (body.data || []).find((c) => c.id === MODEL);
+    const rows = entry?.["x-flop"]?.price_sources || [];
+    const now = Date.now();
+    const counts = new Map();
+    for (const row of rows) {
+      if (typeof row?.miner_address !== "string") continue;
+      if (!(Date.parse(row.effective_at) <= now && now < Date.parse(row.expires_at))) continue;
+      counts.set(row.miner_address, (counts.get(row.miner_address) || 0) + 1);
+    }
+    const admitted = new Set([...counts].filter(([, n]) => n === 1).map(([m]) => m));
+    return { admitted, rows: rows.length, ok: true };
+  } catch (e) {
+    log({ event: "pool_catalog_failed", error: String(e.message || e).slice(0, 160) });
+    return { admitted: new Set(), rows: 0, ok: false };
+  }
+}
+
 export async function buildPool({ log = () => {}, exclude = new Set(), probe = true } = {}) {
   await refreshTables(log);
   const funnel = {};
@@ -293,9 +324,16 @@ export async function buildPool({ log = () => {}, exclude = new Set(), probe = t
   try { writeFileSync(CACHE_FILE, JSON.stringify(cache)); } catch {}
   pool = pool.map((c, i) => ({ ...c, ...(stats[i] || { closed: 0, coopRate: null, subsetClosed: 0, subsetRate: null, typicalGn: null }) }));
 
+  const catalog = await catalogAdmitted(log);
+  funnel.catalogOk = catalog.ok;
+  funnel.catalogRows = catalog.rows;
+  funnel.catalogAdmitted = pool.filter((c) => catalog.admitted.has(c.miner)).length;
   const gated = [], nearMiss = [];
   for (const c of pool) {
     const reasons = [];
+    c.catalogAdmitted = catalog.admitted.has(c.miner);
+    if (!catalog.ok) reasons.push("live catalog unavailable (admission unverified)");
+    else if (!c.catalogAdmitted) reasons.push("not admitted in live catalog (no unique effective price)");
     if (c.coopRate === null || c.closed < 5) reasons.push(`coop sample closed=${c.closed}<5`);
     else if (c.coopRate < 0.80) reasons.push(`coop ${(c.coopRate).toFixed(3)}<0.80`);
     if (c.subsetClosed >= 5 && (c.subsetRate ?? 0) < 0.85) reasons.push(`subset coop ${(c.subsetRate ?? 0).toFixed(3)}<0.85 (n=${c.subsetClosed})`);
