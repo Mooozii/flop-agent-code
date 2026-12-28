@@ -1,54 +1,97 @@
-// multiturn_run.mjs — FLOP Testnet multi-turn Phase 1 (design decision).
-// Ramp: parallel 1 until 2 consecutive settled-PAID with mint confirmed, then parallel 2.
-// Params: escrow 1.0 hard budget cap (no topUp), 32 turns, max_tokens 1024/turn,
-// windowSeconds 14400, cap>=5000 qwen3-14b miners only (no sslip.io), fee gate
-// nextFeeMultiplier >50x => do not open (raised from 35x 2026-12-19 cap-100 era; 35x never opened at 85-100x multiplier). Self forceSettle/finalize authorized for
-// our own multi-turn channels (miner gets 20min post-close, hard deadline endBlock-30min).
-// Multi-turn channels are NEVER added to state/open-channels.txt (heartbeat timeout
-// list voided the 2026-12-18 test mint); channel_timeout.mjs also excludes them.
-// VM replacement: all state/journal on disk under state/multiturn/ (700); --watch
-// recovers claim from journal even if the session process died. Single identity,
-// Testnet only, never --new-wallet. Secrets never printed.
-// Modes: --check (gate/slot, spawn detached session) | --session <id> | --watch | --dry-run
+// multiturn_run.mjs — FLOP Testnet multi-turn Batch B (2026-12-28).
+// 100x surplus, pure cooperative settlement: escrow 1.0 hard cap, no
+// topUp (max=min=budget=1.0, beforeSpend refuses topUp), parallel 1
+// until 2 consecutive settled-PAID with on-chain voucher increase,
+// then parallel 2. MIN_BALANCE 15 + survival floor gate non-unlock
+// spend. Fee gate 100x (maxFeeMultiplierRaw 100n*10n**18n).
+// settle-watch paymentInfo hard gate: forceSettle+finalize estimated
+// fees >1.5 FLOP => never auto-submit, ALERT + keep journal claim.
+// 12-turn prefill engine: Turn0 warmup max64, Turn1 long corpus
+// analysis, Turns2-12 follow-ups, /no_think, max_tokens 256, sliding
+// context (corpus first turn + latest pair) within max_model_len-1500.
+// Multi-turn channels never enter state/open-channels.txt except
+// 0-receipt expired handoff; channel_timeout excludes maxDuration
+// >3600 structurally. Finalized head/state only for expiry decisions.
+// Modes: --check | --dry-run (no enabled needed, never launches) |
+// --session <id> | --watch. Single identity, Testnet only.
 import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync, openSync, readdirSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { Keyring } from "./local/node_modules/@polkadot/keyring/index.js";
 import { cryptoWaitReady } from "./local/node_modules/@polkadot/util-crypto/index.js";
 import * as sdk from "./local/node_modules/@flop-labs/sdk/dist/index.js";
 import { withTxLock } from "./local/tx_lock.mjs";
-import { connectSdkClient } from "./local/rpc_failover.mjs"; // Batch A: genesis-verified backup RPC failover
+import { connectSdkClient } from "./local/rpc_failover.mjs";
+import { buildPool, probeReady, FLOPSCAN_UA } from "./local/multiturn_pool.mjs";
 
 const cc = sdk.computeChannel;
 const BASE = "/home/hatch/workspace/flop-testnet";
 const MT = `${BASE}/state/multiturn`;
 const MODEL = "qwen/qwen3-14b";
-const ESCROW = 1_000_000_000_000_000_000n; // 1.0 FLOP hard cap
-const TURNS = 32, FEE_GATE_X = 50, RESERVE = 1.5, MIN_BALANCE = 15; // supplement: <15 unlock-only
-// BATCH1 (2026-12-25): multi-turn is NON-unlock spend; survival floor
-// 2*unlockCost+0.25 (unlockCost=0.55+est fee+0.03 tip) replaces flat 1.5
-// as projected-balance floor. Fee gate 50x unchanged; SUPPLEMENT
-// 2026-12-25 fund priority: balance <15 = 100% minimal-unlock rolling,
-// no multi-turn; min balance to open raised 10 -> 15 (batch2 revisits).
-// SAFETY 2026-12-25: tip syncs to landed-refund effective tip if recorded
-try { const _et = JSON.parse(readFileSync(`${BASE}/state/effective-tip.json`, 'utf8')); if (_et.tipPlanck) process.env.FLOP_TIP_PLANCK = _et.tipPlanck; } catch {}
-process.env.FLOP_TIP_PLANCK = process.env.FLOP_TIP_PLANCK || "30000000000000000"; // 0.03 default tip via SDK patch (open/forceSettle/finalize)
-// Plan said cap>=5000 (channel snapshotCap scale, edge-31 was 5875); pre-open
-// minerCapacityReservationRate runs ~4200 for typical 14B (measured 2026-12-18),
-// 15115 outliers exist. Filter rate>=4000, rank prefers higher rate: allowance
-// = rate x 4800 blocks, 4200 -> 20.2M Gn / payable cap ~0.40.
+const ESCROW = 1_000_000_000_000_000_000n;
+const TURNS = 13; // Turn0 warmup + Turn1 corpus + Turns2-12 follow-ups
+const FEE_GATE_X = 100, MIN_BALANCE = 15;
+const SETTLE_FEE_GATE = 1.5; // forceSettle+finalize paymentInfo sum cap
 const GENESIS = "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800";
 mkdirSync(`${MT}/logs`, { recursive: true, mode: 0o700 });
 const log = (o) => console.log(JSON.stringify({ t: new Date().toISOString(), ...o }, (_, v) => typeof v === "bigint" ? v.toString() : v));
 const alert = (msg) => { appendFileSync(`${MT}/ALERT.txt`, `${new Date().toISOString()} ${msg}\n`); log({ event: "ALERT", msg }); };
-
 const readJson = (p, dflt) => { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return dflt; } };
 const writeJson = (p, v) => writeFileSync(p, JSON.stringify(v, (_, x) => typeof x === "bigint" ? x.toString() : x, 2), { mode: 0o600 });
 const channels = () => readJson(`${MT}/channels.json`, []);
 const saveChannels = (c) => writeJson(`${MT}/channels.json`, c);
-const ramp = () => readJson(`${MT}/ramp.json`, { streak: 0, paused: false, pauseReason: null, updatedAt: null });
+const ramp = () => readJson(`${MT}/ramp.json`, { streak: 0, voucherStreak: 0, paused: false, pauseReason: null });
 const saveRamp = (r) => writeJson(`${MT}/ramp.json`, { ...r, updatedAt: new Date().toISOString() });
 const ACTIVE = ["running", "awaiting_settle", "force_settled", "closed_unconfirmed"];
 const pidAlive = (pid) => { try { return pid && (process.kill(pid, 0), true); } catch { return false; } };
+
+// Tip: effective landed tip wins; absent + multiplier>=70x => 0.10
+// default (newcomer without refund history must not fall back to
+// 0.03 at 100x); below 70x 0.03. tippedApi Proxy injects tip+era32
+// into every signAndSend so an SDK upgrade dropping the env patch
+// cannot silently return to tip=0/era512.
+let effectiveTip = null;
+try { const et = JSON.parse(readFileSync(`${BASE}/state/effective-tip.json`, "utf8")); if (et.tipPlanck) effectiveTip = BigInt(et.tipPlanck); } catch {}
+function tipPlanckFor(multX) {
+  if (effectiveTip) return effectiveTip;
+  return multX >= 70 ? 100000000000000000n : 30000000000000000n;
+}
+function setTipEnv(multX) { process.env.FLOP_TIP_PLANCK = tipPlanckFor(multX).toString(); process.env.FLOP_ERA_BLOCKS = "32"; }
+function tippedApi(api, multX) {
+  const tip = tipPlanckFor(multX);
+  const wrapExtrinsic = (ext) => new Proxy(ext, {
+    get(t, prop, recv) {
+      const v = Reflect.get(t, prop, t);
+      if (prop === "signAndSend" && typeof v === "function") {
+        return (...args) => {
+          // signAndSend(pair[, opts], cb) | signAndSend(addr, {signer}, cb)
+          const optsIdx = args.findIndex((a) => a && typeof a === "object" && !a.address && !a.publicKey && ("signer" in a || "tip" in a || "era" in a || "nonce" in a));
+          if (optsIdx >= 0) args[optsIdx] = { tip, era: 32, ...args[optsIdx], tip: args[optsIdx].tip ?? tip, era: args[optsIdx].era ?? 32 };
+          else if (args.length >= 2 && typeof args[args.length - 1] === "function") args.splice(args.length - 1, 0, { tip, era: 32 });
+          else args.push({ tip, era: 32 });
+          return v.apply(t, args);
+        };
+      }
+      return typeof v === "function" ? v.bind(t) : v;
+    },
+  });
+  const wrapSection = (sec) => new Proxy(sec, {
+    get(t, prop) {
+      const v = Reflect.get(t, prop, t);
+      if (typeof v === "function") return (...args) => wrapExtrinsic(v.apply(t, args));
+      return v;
+    },
+  });
+  return new Proxy(api, {
+    get(t, prop) {
+      if (prop === "tx") {
+        const tx = Reflect.get(t, prop, t);
+        return new Proxy(tx, { get(tt, p) { const s = Reflect.get(tt, p, tt); return s && typeof s === "object" ? wrapSection(s) : s; } });
+      }
+      const v = Reflect.get(t, prop, t);
+      return typeof v === "function" ? v.bind(t) : v;
+    },
+  });
+}
 
 async function connect() {
   await cryptoWaitReady();
@@ -61,84 +104,69 @@ async function connect() {
   return { pair, client, api: client.api };
 }
 async function chainFacts(api, addr) {
-  const [mult, acct, head] = await Promise.all([
+  const finHash = await api.rpc.chain.getFinalizedHead();
+  const [mult, acct, header] = await Promise.all([
     api.query.transactionPayment.nextFeeMultiplier(),
     api.query.system.account(addr),
-    api.rpc.chain.getHeader(),
+    api.rpc.chain.getHeader(finHash),
   ]);
-  return { multX: Number(BigInt(mult.toString())) / 1e18, balance: Number(BigInt(acct.data.free.toString())) / 1e18, head: head.number.toNumber() };
+  return { multX: Number(BigInt(mult.toString())) / 1e18, balance: Number(BigInt(acct.data.free.toString())) / 1e18, head: header.number.toNumber(), finHash };
 }
-// Projected free balance after opening one channel: escrow 1.0 + est open
-// fee (mult x 0.0119, same estimator as daily_run.sh) + tip + 0.02 buffer.
-// Free balance already excludes escrow locked in active channels, so
-// parallel slots are accounted by the chain read itself.
-// REVIEW1 P1-6.1: tip is the effective FLOP_TIP_PLANCK (synced from
-// state/effective-tip.json above, ~0.10 at 100x), not a hardcoded 0.03 —
-// survival floor at 100x is 3.93, not 3.79.
-function tipFlop() { return Number(BigInt(process.env.FLOP_TIP_PLANCK || "30000000000000000")) / 1e18; }
-function projectedAfterOpen(f) { return f.balance - 1.0 - f.multX * 0.0119 - tipFlop() - 0.02; }
-function survivalFloor(f) { return 2 * (0.55 + f.multX * 0.0119 + tipFlop()) + 0.25; }
+async function voucherBalance(api, addr) {
+  try {
+    if (!api.query.assets?.account) return null;
+    const entries = await api.query.assets.account.entries();
+    let total = 0n, found = false;
+    for (const [key, val] of entries) {
+      const args = key.args?.map((a) => a.toString()) || [];
+      if (args.includes(addr)) { total += BigInt(val.unwrap ? val.unwrap().balance.toString() : val.balance.toString()); found = true; }
+    }
+    return found ? total.toString() : null;
+  } catch { return null; }
+}
+function tipFlop(multX) { return Number(tipPlanckFor(multX)) / 1e18; }
+function openFeeEst(f) { return f.multX * 0.0119; }
+function projectedAfterOpen(f) { return f.balance - 1.0 - openFeeEst(f) - tipFlop(f.multX) - 0.02; }
+function survivalFloor(f) { return 2 * (0.55 + openFeeEst(f) + tipFlop(f.multX)) + 0.25; }
 function reserveOk(f) { return projectedAfterOpen(f) >= survivalFloor(f); }
 function slotLimit(balance) {
   const r = ramp();
-  if (r.paused) return 0;
-  if (balance < MIN_BALANCE) return 0;
-  let lim = r.streak >= 2 ? 2 : 1;
-  if (balance < 50) lim = Math.min(lim, 1);
-  return lim;
+  if (r.paused || balance < MIN_BALANCE) return 0;
+  return (r.streak >= 2 && (r.voucherStreak ?? 0) >= 2) ? 2 : 1;
 }
 function activeCount() {
   return channels().filter((c) => ACTIVE.includes(c.status) && (c.status !== "running" || pidAlive(c.pid) || Date.now() - Date.parse(c.startedAt) < 3 * 3600e3)).length;
 }
-
-// ---------- miner selection: expected-Gn ranking (14B x success), cap>=5000 on chain ----------
-async function pickMiners(api, exclude) {
-  const cands = readJson(`${BASE}/state/candidates.json`, [])
-    .filter((c) => c.model === MODEL && c.ready && c.min_escrow <= 1.0 && !/sslip\.io/.test(c.endpoint) && !exclude.has(c.miner))
-    // Kiyo overlay fields come via candidates.json (daily_run annotates);
-    // 6h success + vs_model factor when present, else old expected-Gn.
-    .sort((a, b) => {
-      const score = (c) => {
-        const sr = (typeof c.kiyo_success === "number" && (c.kiyo_n_open ?? 0) >= 5) ? c.kiyo_success : (c.success_rate ?? 0);
-        const vs = (typeof c.kiyo_vs_model === "number" && (c.kiyo_n_open ?? 0) >= 5) ? 0.8 + 0.2 * Math.min(c.kiyo_vs_model, 2.5) : 1.0;
-        return 14 * sr * vs + (c.settled_1h ?? 0) / 1000;
-      };
-      return score(b) - score(a);
-    });
-  // note: rate checked on-chain below; first 10 by expected-Gn probed
-  const out = [];
-  for (const c of cands.slice(0, 10)) {
-    try {
-      const cap = await api.query.computeChannel.minerCapacityReservationRate(c.miner);
-      const capVal = BigInt(cap.toString());
-      log({ event: "miner_cap", miner: c.miner, endpoint: c.endpoint, cap: capVal.toString(), success: c.success_rate, settled1h: c.settled_1h, inProgress: c.in_progress });
-      if (capVal >= 4000n) out.push({ ...c, cap: capVal.toString() });
-    } catch (e) { log({ event: "miner_cap_error", miner: c.miner, message: String(e.message || e).slice(0, 200) }); }
-    if (out.length >= 3) break;
-  }
-  return out;
-}
+const poolRow = (c) => ({
+  miner: c.miner, operator: c.operator, endpoint: c.endpoint, cap: c.cap, freePlaces: c.freePlaces,
+  coopRate: c.coopRate, closed: c.closed, subsetRate: c.subsetRate, subsetClosed: c.subsetClosed,
+  kiyoSuccess: c.kiyoSuccess, kiyoN: c.kiyoN, typicalGn: c.typicalGn, gateReasons: c.gateReasons,
+});
 
 // ---------- --check / --dry-run ----------
 async function check(dry) {
-  if (!existsSync(`${MT}/enabled`)) { log({ event: "check_skip", reason: "multiturn not enabled (no state/multiturn/enabled)" }); return; }
+  if (!dry && !existsSync(`${MT}/enabled`)) { log({ event: "check_skip", reason: "multiturn not enabled (no state/multiturn/enabled)" }); return; }
   const r = ramp();
-  if (r.paused) { log({ event: "check_skip", reason: "ramp paused", pauseReason: r.pauseReason }); return; }
+  if (r.paused && !dry) { log({ event: "check_skip", reason: "ramp paused", pauseReason: r.pauseReason }); return; }
   const { pair, client, api } = await connect();
   try {
     const f = await chainFacts(api, pair.address);
+    setTipEnv(f.multX);
     const lim = slotLimit(f.balance), act = activeCount();
-    log({ event: "check", multX: f.multX, balance: f.balance, head: f.head, streak: r.streak, slotLimit: lim, active: act, dry });
-    if (f.multX > FEE_GATE_X && !(dry && process.env.MT_DRY_FORCE)) { log({ event: "check_skip", reason: `fee gate: multiplier ${f.multX}x > ${FEE_GATE_X}x` }); return; }
-    if (f.balance < MIN_BALANCE) { log({ event: "check_skip", reason: `balance ${f.balance} <${MIN_BALANCE} (unlock-only below 15)` }); return; }
-    if (!reserveOk(f)) { log({ event: "check_skip", reason: `survival floor ${survivalFloor(f).toFixed(4)} would break: projected ${projectedAfterOpen(f).toFixed(4)} after escrow 1.0 + est fee ${(f.multX * 0.0119).toFixed(4)}` }); return; }
+    log({ event: "check", multX: f.multX, balance: f.balance, head: f.head, streak: r.streak, voucherStreak: r.voucherStreak ?? 0, slotLimit: lim, active: act, dry, enabled: existsSync(`${MT}/enabled`) });
+    const { pool, nearMiss, funnel } = await buildPool({ log, exclude: new Set(channels().filter((c) => ACTIVE.includes(c.status)).map((c) => c.miner)) });
+    log({ event: "pool_funnel", ...funnel });
+    log({ event: "pool_top10", candidates: pool.slice(0, 10).map(poolRow) });
+    if (nearMiss.length) log({ event: "pool_near_miss_top10", candidates: nearMiss.slice(0, 10).map(poolRow) });
+    if (f.multX > FEE_GATE_X) { log({ event: "check_skip", reason: `fee gate: multiplier ${f.multX}x > ${FEE_GATE_X}x` }); return; }
+    if (f.balance < MIN_BALANCE) { log({ event: "check_skip", reason: `balance ${f.balance} <${MIN_BALANCE}` }); return; }
+    if (!reserveOk(f)) { log({ event: "check_skip", reason: `survival floor ${survivalFloor(f).toFixed(4)} would break: projected ${projectedAfterOpen(f).toFixed(4)}` }); return; }
     if (act >= lim) { log({ event: "check_skip", reason: `slots full ${act}/${lim}` }); return; }
-    const miners = await pickMiners(api, new Set(channels().filter((c) => ACTIVE.includes(c.status)).map((c) => c.miner)));
-    if (!miners.length) { log({ event: "check_skip", reason: "no rate>=4000 candidate" }); return; }
-    log({ event: "check_ok", miner: miners[0].miner, endpoint: miners[0].endpoint, cap: miners[0].cap });
+    if (!pool.length) { log({ event: "check_skip", reason: "dynamic pool empty after hard gates (see pool_near_miss_top10)" }); return; }
+    log({ event: "check_ok", miner: pool[0].miner, endpoint: pool[0].endpoint, cap: pool[0].cap, operator: pool[0].operator });
     if (dry) { log({ event: "dry_run_no_launch" }); return; }
     const id = `mt-${Date.now()}`;
-    const rec = { id, channelId: null, miner: miners[0].miner, endpoint: miners[0].endpoint, status: "running", startedAt: new Date().toISOString(), turnsDone: 0, totalGn: "0", journalDir: `${MT}/journal-${id}`, pid: null };
+    const rec = { id, channelId: null, miner: pool[0].miner, endpoint: pool[0].endpoint, status: "running", startedAt: new Date().toISOString(), turnsDone: 0, totalGn: "0", journalDir: `${MT}/journal-${id}`, pid: null, voucherBefore: await voucherBalance(api, pair.address) };
     const all = channels(); all.push(rec); saveChannels(all);
     const out = openSync(`${MT}/logs/${id}.log`, "a");
     const child = spawn(process.execPath, [`${BASE}/multiturn_run.mjs`, "--session", id], { detached: true, stdio: ["ignore", out, out] });
@@ -148,25 +176,66 @@ async function check(dry) {
   } finally { await client.disconnect().catch(() => {}); }
 }
 
-// ---------- --session ----------
-const TOPICS = [
-  "the Swiss Patent Office years and the 1905 papers", "the photoelectric effect and Planck's quantum hypothesis",
-  "Brownian motion and the reality of atoms", "special relativity and the constancy of light speed",
-  "mass-energy equivalence and its experimental confirmations", "general relativity and the equivalence principle",
-  "the 1919 eclipse expedition and Eddington", "the Nobel Prize of 1921 and why it was not for relativity",
-  "Einstein and Bohr: the EPR argument", "gravitational waves from prediction to LIGO",
-  "the cosmological constant: blunder or prophecy", "Bose-Einstein condensates",
-  "Einstein's later unified field theory attempts", "the EPR paradox and Bell tests",
-  "Einstein and the atomic bomb: the Szilard letter", "quantum entanglement from philosophy to technology",
-  "black holes: Schwarzschild, Hawking radiation and information", "the expanding universe and Hubble's law",
-  "dark matter: evidence from Zwicky to galaxy rotation curves", "dark energy and the accelerating universe",
-  "the cosmic microwave background and precision cosmology", "neutrinos: from Pauli's desperate remedy to oscillation",
-  "the Higgs boson and the Large Hadron Collider", "quantum computing: qubits, error correction, supremacy claims",
-  "superconductivity from Kamerlingh Onnes to high-temperature cuprates", "the Standard Model and its open cracks",
-  "string theory: promise, criticism and testability", "loop quantum gravity and discrete spacetime",
-  "the arrow of time and entropy", "life's origin: chemistry to the first cells",
-  "exoplanets and the search for biosignatures", "a final synthesis: what a century of physics changed about space, time, matter and light",
+// ---------- corpora / prompts ----------
+const CORPORA = readJson(`${BASE}/local/multiturn_corpora.json`, []);
+function nextCorpus() {
+  const idxFile = `${MT}/corpus-index.json`;
+  const cur = readJson(idxFile, { next: 0 });
+  const i = CORPORA.length ? cur.next % CORPORA.length : 0;
+  writeJson(idxFile, { next: i + 1 });
+  const main = CORPORA[i] || { title: "science", body: "" };
+  // assemble ~48k chars (~12k tokens) from rotating real long texts
+  let body = main.body || "";
+  let j = i;
+  while (body.length < 48000 && CORPORA.length > 1) {
+    j = (j + 1) % CORPORA.length;
+    body += `\n\n--- ${CORPORA[j].title} ---\n` + (CORPORA[j].body || "").slice(0, 48000 - body.length);
+    if (j === i) break;
+  }
+  return { title: main.title, body: body.slice(0, 64000) };
+}
+const FOLLOWUPS = [
+  "Identify the three most important causal mechanisms in the text and explain how they interact, citing specific details.",
+  "Contrast two competing interpretations or models mentioned or implied by the text; which evidence discriminates between them?",
+  "Trace the historical development: what changed, when, and what measurement or event forced the change?",
+  "Quantify the key magnitudes: orders of magnitude, rates, and timescales, and check them for internal consistency.",
+  "What are the main failure modes, edge cases, or exceptions, and how do practitioners handle them?",
+  "Connect this topic to a neighboring field: what concepts transfer, and where does the analogy break?",
+  "Design an experiment or observation that would test the central claim; state predictions for each outcome.",
+  "Summarize the open problems ranked by importance, with what a solution would unlock.",
+  "Re-derive the central result from first principles in outline, naming every assumption.",
+  "What would a skeptical expert challenge first, and how strong is the reply from the text?",
+  "Give a final synthesis: the five ideas to retain, each with its strongest supporting evidence from the text.",
 ];
+const cleanText = (s) => String(s || "")
+  .replace(/<think>[\s\S]*?<\/think>/gi, "")
+  .split("\n").filter((line, i, a) => line.trim() === "" || a.indexOf(line) === i).join("\n").trim();
+const estTokens = (msgs) => Math.ceil(msgs.reduce((n, m) => n + m.content.length, 0) / 4);
+
+// minerFetch: refresh x-flop-session-challenge on 503/429/401 and
+// retry with backoff up to 15 minutes (cooperative-settle保底 1).
+function minerFetch(endpoint) {
+  return async (url, opts = {}) => {
+    const deadline = Date.now() + 15 * 60e3;
+    let delay = 2000;
+    for (;;) {
+      const res = await fetch(url, opts);
+      if (![503, 429, 401].includes(res.status) || Date.now() + delay > deadline) return res;
+      try { await res.text(); } catch {}
+      let challenge = null;
+      try {
+        const probe = await fetch(endpoint.replace(/\/$/, "") + "/session/info", { signal: AbortSignal.timeout(10000), headers: { "user-agent": FLOPSCAN_UA } });
+        challenge = probe.headers.get("x-flop-session-challenge");
+      } catch {}
+      log({ event: "miner_fetch_retry", status: res.status, challengeRefreshed: !!challenge, delayMs: delay });
+      await new Promise((r) => setTimeout(r, delay));
+      delay = Math.min(delay * 2, 60000);
+      if (challenge) opts = { ...opts, headers: { ...(opts.headers || {}), "x-flop-session-challenge": challenge } };
+    }
+  };
+}
+
+// ---------- --session ----------
 async function session(id) {
   const all = channels(); const rec = all.find((c) => c.id === id);
   if (!rec) { log({ event: "session_error", id, message: "record not found" }); process.exit(2); }
@@ -174,31 +243,30 @@ async function session(id) {
   const { pair, client, api } = await connect();
   try {
     const f = await chainFacts(api, pair.address);
+    setTipEnv(f.multX);
     log({ event: "session_start", id, multX: f.multX, balance: f.balance });
     if (f.multX > FEE_GATE_X) { rec.status = "failed_preopen"; rec.note = `fee gate ${f.multX}x`; save(); return; }
-    if (f.balance < MIN_BALANCE) { rec.status = "failed_preopen"; rec.note = `balance ${f.balance} <${MIN_BALANCE} (unlock-only below 15)`; save(); return; }
-    if (!reserveOk(f)) { rec.status = "failed_preopen"; rec.note = `survival floor ${survivalFloor(f).toFixed(4)} would break: projected ${projectedAfterOpen(f).toFixed(4)}`; save(); return; }
+    if (f.balance < MIN_BALANCE) { rec.status = "failed_preopen"; rec.note = `balance ${f.balance} <${MIN_BALANCE}`; save(); return; }
+    if (!reserveOk(f)) { rec.status = "failed_preopen"; rec.note = `survival floor ${survivalFloor(f).toFixed(4)} would break`; save(); return; }
     const catalog = await cc.fetchCatalog("https://gateway.testnet.flop.network", fetch);
     const entry = catalog.find((c) => c.id === MODEL);
     if (!entry) throw new Error("model not in catalog");
-    const exclude = new Set();
+    const maxModelLen = entry.contextLength || entry.max_model_len || 40960;
+    const { pool } = await buildPool({ log, exclude: new Set() });
+    const candidates = rec.miner ? [{ miner: rec.miner, endpoint: rec.endpoint }, ...pool.filter((c) => c.miner !== rec.miner)] : pool;
+    if (!candidates.length) { rec.status = "failed_preopen"; rec.note = "dynamic pool empty"; save(); return; }
+    const corpus = nextCorpus();
+    rec.corpus = corpus.title; save();
     let lastErr = null;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      // Re-verify before EVERY attempt with fresh chain facts: a capacity-
-      // full/failed attempt may have burned the open fee, and the multiplier
-      // may have moved since session_start. Hard reserve must still hold.
+    for (let attempt = 1; attempt <= Math.min(3, candidates.length); attempt++) {
       if (attempt > 1) {
         const f2 = await chainFacts(api, pair.address);
-        log({ event: "session_attempt_recheck", id, attempt, multX: f2.multX, balance: f2.balance, projectedAfterOpen: Number(projectedAfterOpen(f2).toFixed(4)) });
-        if (f2.multX > FEE_GATE_X) { lastErr = new Error(`fee gate ${f2.multX}x before attempt ${attempt}`); break; }
-        if (f2.balance < MIN_BALANCE) { lastErr = new Error(`balance ${f2.balance} <${MIN_BALANCE} before attempt ${attempt}`); break; }
-        if (!reserveOk(f2)) { lastErr = new Error(`survival floor ${survivalFloor(f).toFixed(4)} would break before attempt ${attempt}: projected ${projectedAfterOpen(f2).toFixed(4)}`); break; }
+        setTipEnv(f2.multX);
+        if (f2.multX > FEE_GATE_X || f2.balance < MIN_BALANCE || !reserveOk(f2)) { lastErr = new Error("gate recheck failed before attempt " + attempt); break; }
       }
-      const miners = attempt === 1 && rec.miner ? [{ miner: rec.miner, endpoint: rec.endpoint }] : await pickMiners(api, exclude);
-      if (!miners.length) { lastErr = new Error("no rate>=4000 miner"); break; }
-      const { miner, endpoint } = miners[0];
-      exclude.add(miner);
+      const { miner, endpoint } = candidates[attempt - 1];
       rec.miner = miner; rec.endpoint = endpoint; save();
+      let sess = null;
       try {
         const model = cc.directModelFromCatalog(entry, miner);
         const head = await api.rpc.chain.getFinalizedHead();
@@ -209,54 +277,137 @@ async function session(id) {
         const identity = { ...model.identity, measuredRoot: raw.unwrap().toU8a(true) };
         mkdirSync(rec.journalDir, { recursive: true, mode: 0o700 });
         const journal = new cc.FileSpendJournal(rec.journalDir, GENESIS, pair.address);
-        const submitter = new cc.FlopChainSubmitter(api, client.signer, true);
+        const tapi = tippedApi(api, f.multX);
+        const submitter = new cc.FlopChainSubmitter(tapi, client.signer, true);
         const worst = (envelope) => cc.worstCaseTurnGn(model.price, model.contextLength, envelope);
-        const sess = await cc.LongSession.open({
-          api, submitter, journal, miner, endpoint, modelIdentity: identity,
+        sess = await cc.LongSession.open({
+          api: tapi, submitter, journal, miner, endpoint, modelIdentity: identity,
+          fetchImpl: minerFetch(endpoint),
           windowSeconds: 14400, minOfferWindowSeconds: 7200, maxLockSeconds: 28800,
-          maxChannelPlanck: ESCROW, minChannelPlanck: ESCROW, topUpPlanck: "required",
-          budgetPlanck: ESCROW, maxFeeMultiplierRaw: BigInt(FEE_GATE_X) * 10n ** 18n,
+          maxChannelPlanck: ESCROW, minChannelPlanck: ESCROW, topUpPlanck: ESCROW,
+          budgetPlanck: ESCROW, maxFeeMultiplierRaw: 100n * 10n ** 18n,
           maxTurns: TURNS, worstCaseTurnGn: worst, turnTimeoutSeconds: 600,
           indexerUrl: "https://mailbox.testnet.flop.network", walletEvidence: true,
+          beforeSpend: async (kind) => {
+            if (kind === "topUp") throw new Error("topUp forbidden: escrow 1.0 hard cap");
+            // last-second free-slot check at best block: full => throw
+            // before signing, zero burn, caller tries next candidate
+            const c = candidates[attempt - 1];
+            if (c.freePlaces !== null && c.freePlaces !== undefined && c.freePlaces <= 0) throw new Error("miner full at beforeSpend (freePlaces=0)");
+            if (!(await probeReady(c, 5000))) throw new Error("miner not ready at beforeSpend");
+          },
         });
-        const messages = [{ role: "system", content: "You are a meticulous science historian. Answer in rich detail with dates, names, primary sources and comparisons. Build on everything said earlier in this conversation and explicitly connect each answer to the previous ones. Write at length." }];
-        let totalGn = 0n; const t0 = Date.now();
-        for (let i = 0; i < TURNS; i++) {
-          messages.push({ role: "user", content: `Turn ${i + 1} of ${TURNS}. Continue our long discussion with a detailed, source-rich analysis of ${TOPICS[i]}. Refer back to specific points from your earlier answers, contrast competing interpretations, quote or paraphrase primary documents where possible, and end with three open questions that the next turn should take up. Be thorough and do not summarize prematurely.` });
-          const envelope = { version: "flop.chat-turn.v1", model: MODEL, messages: [...messages], max_tokens: 1024 };
+        const system = { role: "system", content: "You are a meticulous analyst. Answer precisely, cite details from the provided text, and build on earlier answers. /no_think" };
+        let corpusBody = corpus.body;
+        let totalGn = 0n, slowCount = 0, lastAssistant = "";
+        const t0 = Date.now();
+        for (let turn = 0; turn < TURNS; turn++) {
+          let messages, maxTokens;
+          if (turn === 0) {
+            messages = [system, { role: "user", content: `Reply with a one-sentence readiness confirmation for a long analysis of ${corpus.title}. /no_think` }];
+            maxTokens = 64;
+          } else if (turn === 1) {
+            messages = [system, { role: "user", content: `Read the following long text carefully.\n\n${corpusBody}\n\nDeep analysis task: explain the central mechanisms, evidence, magnitudes and open problems in this text, citing specific details throughout. /no_think` }];
+            maxTokens = 256;
+          } else {
+            // sliding: corpus first turn + latest Q/A pair only
+            messages = [system,
+              { role: "user", content: `Reference text (${corpus.title}):\n\n${corpusBody}\n\nAnswer follow-ups from this text and the previous answer. /no_think` },
+              { role: "assistant", content: lastAssistant || "(previous answer unavailable)" },
+              { role: "user", content: FOLLOWUPS[turn - 2] + " /no_think" }];
+            maxTokens = 256;
+          }
+          while (estTokens(messages) > maxModelLen - 1500 && corpusBody.length > 8000) {
+            corpusBody = corpusBody.slice(0, Math.floor(corpusBody.length * 0.8));
+            messages = messages.map((m) => m.role === "user" && m.content.includes(corpus.title) ? { ...m, content: m.content.slice(0, Math.floor(m.content.length * 0.85)) } : m);
+          }
+          const envelope = { version: "flop.chat-turn.v1", model: MODEL, messages, max_tokens: maxTokens };
           let text = ""; const ts = Date.now();
-          const res = await sess.turn(envelope, { requestId: `${id}-t${i + 1}`, onText: (s) => { text += s; } });
+          const res = await sess.turn(envelope, { requestId: `${id}-t${turn}`, onText: (s) => { text += s; } });
+          const secs = (Date.now() - ts) / 1000;
           totalGn += res.receipt.gN;
-          rec.channelId = res.channelId; rec.turnsDone = i + 1; rec.totalGn = totalGn.toString(); save();
-          log({ event: "turn_done", id, turn: i + 1, channelId: res.channelId, gN: res.receipt.gN.toString(), totalGn: totalGn.toString(), secs: Math.round((Date.now() - ts) / 1000) });
-          messages.push({ role: "assistant", content: text || "(empty reply)" });
+          rec.channelId = res.channelId; rec.turnsDone = turn + 1; rec.totalGn = totalGn.toString(); save();
+          lastAssistant = cleanText(text).slice(0, 6000);
+          log({ event: "turn_done", id, turn, channelId: res.channelId, gN: res.receipt.gN.toString(), totalGn: totalGn.toString(), secs: Math.round(secs) });
+          if (secs > 150) {
+            slowCount++;
+            if (slowCount === 1) { corpusBody = corpusBody.slice(0, Math.floor(corpusBody.length / 2)); log({ event: "slow_turn_shrink", id, turn, secs: Math.round(secs) }); }
+            else { log({ event: "slow_turn_close", id, turn, secs: Math.round(secs) }); break; }
+          }
         }
         rec.status = "awaiting_settle"; rec.turnsEndedAt = new Date().toISOString(); save();
+        await allowanceWait(api, rec, totalGn);
         log({ event: "closing", id, turnsDone: rec.turnsDone, totalGn: totalGn.toString(), elapsedSecs: Math.round((Date.now() - t0) / 1000) });
-        // close() hung 7min+ in the 2026-12-18 test: bound it, never kill turns,
-        // watcher forceSettles from journal claim if miner does not settle.
-        const report = await Promise.race([
-          sess.close(),
-          new Promise((res) => setTimeout(() => res(null), 600_000)),
-        ]);
+        const report = await timedClose(sess, id);
         if (report) log({ event: "closed", id, debited: report.debited.toString(), unresolved: report.unresolved, channels: report.channels });
-        else log({ event: "close_timeout", id, note: "close() exceeded 600s; settle-watch will forceSettle" });
         rec.closeAttemptedAt = new Date().toISOString(); save();
         return;
       } catch (e) {
         lastErr = e;
-        log({ event: "session_attempt_error", id, attempt, miner, code: e.code, message: String(e.message || e).slice(0, 500), channelId: rec.channelId });
-        if (rec.channelId) { // channel open: never open another, watcher owns settlement
-          rec.status = "awaiting_settle"; rec.turnsEndedAt = rec.turnsEndedAt || new Date().toISOString(); save();
-          alert(`multiturn ${id} channel ${rec.channelId} error after open (${String(e.message || e).slice(0, 200)}); settle-watch owns it`);
+        const msg = String(e.message || e);
+        log({ event: "session_attempt_error", id, attempt, miner, code: e.code, message: msg.slice(0, 500), channelId: rec.channelId, turnsDone: rec.turnsDone });
+        if (/State already discarded/i.test(msg)) {
+          // outcomeWithoutHistory fallback: journal claim decides —
+          // claim exists => settle-watch owns it; none => 0-receipt
+          const jc = journalClaim(rec);
+          log({ event: "outcome_without_history", id, hasClaim: !!jc?.claim, channelId: jc?.channelId || rec.channelId });
+          if (jc?.claim) { rec.channelId = jc.channelId; rec.status = "awaiting_settle"; rec.turnsEndedAt = rec.turnsEndedAt || new Date().toISOString(); save(); alert(`multiturn ${id} State already discarded with journal claim; settle-watch owns ${rec.channelId}`); return; }
+        }
+        if (rec.channelId && rec.turnsDone >= 2) {
+          // Turn>=2 exception: timed cooperative close before exit
+          if (sess) await timedClose(sess, id).catch(() => null);
+          rec.status = "awaiting_settle"; rec.turnsEndedAt = rec.turnsEndedAt || new Date().toISOString(); rec.closeAttemptedAt = new Date().toISOString(); save();
+          alert(`multiturn ${id} channel ${rec.channelId} error after turn ${rec.turnsDone} (${msg.slice(0, 200)}); cooperative close attempted, settle-watch owns it`);
           return;
         }
-        // pre-open failure (capacity/no-offer): try next miner, max 3 attempts
+        if (rec.channelId) {
+          // 0-receipt: handoff to ordinary timeout list, no void/pause
+          rec.status = "zero_receipt_handoff"; rec.note = msg.slice(0, 300); save();
+          appendFileSync(`${BASE}/state/open-channels.txt`, rec.channelId + "\n");
+          log({ event: "zero_receipt_handoff", id, channelId: rec.channelId });
+          return;
+        }
+        // pre-open failure: next candidate, max 3 attempts
       }
     }
     rec.status = "failed_preopen"; rec.note = String(lastErr?.message || lastErr).slice(0, 300); save();
     log({ event: "session_failed_preopen", id, note: rec.note });
   } finally { await client.disconnect().catch(() => {}); }
+}
+async function timedClose(sess, id) {
+  const report = await Promise.race([
+    sess.close().catch((e) => { log({ event: "close_error", id, message: String(e.message || e).slice(0, 300) }); return null; }),
+    new Promise((res) => setTimeout(() => res(null), 600_000)),
+  ]);
+  if (!report) log({ event: "close_timeout", id, note: "close() exceeded 600s; settle-watch owns settlement" });
+  return report;
+}
+// Wait for calibrated allowance blocks before close():
+// authoredOpenedAt + ceilDiv(aggGn, min(snapshotCap,currentCap)) + 2,
+// never past endBlock-100. Finalized head only.
+async function allowanceWait(api, rec, totalGn) {
+  if (!rec.channelId || totalGn <= 0n) return;
+  try {
+    for (;;) {
+      const finHash = await api.rpc.chain.getFinalizedHead();
+      const head = (await api.rpc.chain.getHeader(finHash)).number.toNumber();
+      const chOpt = await api.query.computeChannel.channels.at(finHash, rec.channelId);
+      if (!chOpt?.isSome) return;
+      const ch = chOpt.unwrap();
+      const authored = Number((ch.authoredOpenedAt ?? ch.openedAt).toString());
+      const maxDur = Number(ch.sla.maxDuration.toString());
+      const endBlock = Number(ch.openedAt.toString()) + maxDur;
+      const snap = ch.snapshotCap?.isSome ? BigInt(ch.snapshotCap.unwrap().toString()) : null;
+      const cur = ch.currentCap?.isSome ? BigInt(ch.currentCap.unwrap().toString()) : null;
+      const cap = snap !== null && cur !== null ? (snap < cur ? snap : cur) : (snap ?? cur);
+      if (!cap || cap <= 0n) return;
+      const needBlock = authored + Number((totalGn + cap - 1n) / cap) + 2;
+      const target = Math.min(needBlock, endBlock - 100);
+      log({ event: "allowance_wait", id: rec.id, head, needBlock, endBlock, target });
+      if (head >= target) return;
+      await new Promise((r) => setTimeout(r, 10000));
+    }
+  } catch (e) { log({ event: "allowance_wait_error", id: rec.id, message: String(e.message || e).slice(0, 200) }); }
 }
 
 // ---------- --watch ----------
@@ -274,21 +425,24 @@ function journalClaim(rec) {
 }
 async function flopscanChannel(channelId) {
   try {
-    const r = await fetch(`https://testnet.flopscan.io/api/channels/${channelId}`, { signal: AbortSignal.timeout(15000) });
+    const r = await fetch(`https://testnet.flopscan.io/api/channels/${channelId}`, { signal: AbortSignal.timeout(15000), headers: { "user-agent": FLOPSCAN_UA } });
     const d = await r.json();
     if (d && !d.error) return d;
   } catch {}
   return null;
 }
-function settleOutcome(rec, ok, detail, paidFlop = null) {
+async function settleOutcome(rec, ok, detail, paidFlop = null, api = null, addr = null) {
   const r = ramp();
   if (ok) {
-    r.streak += 1; saveRamp(r);
-    // Cycle-lock marker (design rule): accumulate the REAL on-chain
-    // minerPaid (REVIEW1 P1-6.2: hardcoded 0.85 locked single-turn unlock
-    // even when actual paid was 0.09/0.365 < 0.425). Unknown paid adds 0 —
-    // never fabricate. settledAt/flag only once cumulative >=0.425, same
-    // as daily_run.sh. Reset on grant/agent_spend_missing.
+    r.streak += 1;
+    // voucher confirmation: on-chain asset balance must increase vs
+    // session start; unknown/unavailable never counts (fail-closed)
+    if (api && addr && rec.voucherBefore !== null && rec.voucherBefore !== undefined) {
+      const now = await voucherBalance(api, addr);
+      if (now !== null && BigInt(now) > BigInt(rec.voucherBefore)) r.voucherStreak = (r.voucherStreak ?? 0) + 1;
+      log({ event: "voucher_check", id: rec.id, before: rec.voucherBefore, now, voucherStreak: r.voucherStreak ?? 0 });
+    }
+    saveRamp(r);
     try {
       const lockP = `${BASE}/state/cycle-lock.json`;
       const cur = readJson(lockP, {});
@@ -301,12 +455,28 @@ function settleOutcome(rec, ok, detail, paidFlop = null) {
       log({ event: "cycle_lock_update", id: rec.id, minerPaid: paid || null, cumulativeMinerPaid: cum });
     } catch {}
     rec.status = "settled_paid";
-    alert(`multiturn ${rec.id} settled PAID ${detail}; streak=${r.streak}${r.streak >= 2 ? " (parallel 2 unlocked)" : ""}`);
+    alert(`multiturn ${rec.id} settled PAID ${detail}; streak=${r.streak} voucherStreak=${r.voucherStreak ?? 0}${r.streak >= 2 && (r.voucherStreak ?? 0) >= 2 ? " (parallel 2 unlocked)" : ""}`);
   } else {
-    r.streak = 0; r.paused = true; r.pauseReason = `voided ${rec.id}: ${detail}`; saveRamp(r);
+    r.streak = 0; r.voucherStreak = 0; r.paused = true; r.pauseReason = `voided ${rec.id}: ${detail}`; saveRamp(r);
     rec.status = "refunded_void";
-    alert(`multiturn ${rec.id} VOIDED ${detail}; streak reset, multi-turn PAUSED pending main-agent review`);
+    alert(`multiturn ${rec.id} VOIDED ${detail}; streak reset, multi-turn PAUSED pending review`);
   }
+}
+// paymentInfo hard gate: estimate forceSettle + finalize at live
+// multiplier; sum >1.5 FLOP => refuse auto-submit (100x measured
+// 8.447). Estimation failure also refuses (fail-closed).
+async function settleFeeGate(api, pair, jc, channelId) {
+  try {
+    const forceArgs = cc.settlementArgs ? cc.settlementArgs(jc.claim) : null;
+    if (!forceArgs) return { ok: false, reason: "settlementArgs unavailable" };
+    const [fi, zi] = await Promise.all([
+      api.tx.computeChannel.forceSettle(...forceArgs).paymentInfo(pair),
+      api.tx.computeChannel.finalize(channelId).paymentInfo(pair),
+    ]);
+    const forceFee = Number(BigInt(fi.partialFee.toString())) / 1e18;
+    const finalizeFee = Number(BigInt(zi.partialFee.toString())) / 1e18;
+    return { ok: forceFee + finalizeFee <= SETTLE_FEE_GATE, forceFee, finalizeFee, sum: forceFee + finalizeFee };
+  } catch (e) { return { ok: false, reason: String(e.message || e).slice(0, 200) }; }
 }
 async function watch() {
   const all = channels();
@@ -315,47 +485,60 @@ async function watch() {
   const { pair, client, api } = await connect();
   try {
     const f = await chainFacts(api, pair.address);
-    const submitter = new cc.FlopChainSubmitter(api, client.signer, true);
+    setTipEnv(f.multX);
+    const tapi = tippedApi(api, f.multX);
+    const submitter = new cc.FlopChainSubmitter(tapi, client.signer, true);
     const chainClient = new cc.ComputeChannelChainClient(submitter);
     for (const rec of act) {
       const jc = journalClaim(rec);
       if (jc?.channelId && !rec.channelId) rec.channelId = jc.channelId;
       if (jc?.endBlock) rec.endBlock = jc.endBlock;
       if (!rec.channelId) { log({ event: "watch_no_channel_yet", id: rec.id, status: rec.status }); continue; }
-      const chOpt = await api.query.computeChannel.channels(rec.channelId);
+      const chOpt = await api.query.computeChannel.channels.at(f.finHash, rec.channelId);
       const stateType = chOpt?.isSome ? chOpt.unwrap().state.type : "gone";
       log({ event: "watch", id: rec.id, channelId: rec.channelId, status: rec.status, chainState: stateType, head: f.head, endBlock: rec.endBlock, turnsDone: rec.turnsDone });
       if (stateType === "gone" || /closed/i.test(stateType)) {
-        if (rec.finalizeMinerPaid) { settleOutcome(rec, true, `minerPaid=${rec.finalizeMinerPaid}`, Number(rec.finalizeMinerPaid)); continue; }
+        if (rec.finalizeMinerPaid) { await settleOutcome(rec, true, `minerPaid=${rec.finalizeMinerPaid}`, Number(rec.finalizeMinerPaid), api, pair.address); continue; }
         const fs = await flopscanChannel(rec.channelId);
         const s = JSON.stringify(fs || {});
         if (fs && /paid|settled/i.test(s) && !/refund|timedout/i.test(s)) {
-          // normalize planck vs FLOP units before accumulating
           let paid = Number(fs.minerPaid ?? fs.miner_paid);
           if (!(paid > 0)) paid = null; else if (paid > 1e6) paid = paid / 1e18;
           rec.minerPaid = paid;
-          settleOutcome(rec, true, `flopscan minerPaid=${rec.minerPaid}`, paid);
+          await settleOutcome(rec, true, `flopscan minerPaid=${rec.minerPaid}`, paid, api, pair.address);
         } else if (fs && /refund|timedout/i.test(s)) {
-          settleOutcome(rec, false, "flopscan timedout/REFUNDED");
+          if ((rec.turnsDone ?? 0) < 2 && !jc?.claim) {
+            rec.status = "zero_receipt_handoff";
+            log({ event: "zero_receipt_refunded_no_void", id: rec.id });
+          } else await settleOutcome(rec, false, "flopscan timedout/REFUNDED");
         } else {
           rec.status = "closed_unconfirmed";
           log({ event: "watch_closed_unconfirmed", id: rec.id, note: "flopscan unavailable/ambiguous; will recheck, streak untouched" });
         }
         continue;
       }
-      // still open
       if (rec.status === "running" && !pidAlive(rec.pid) && Date.now() - Date.parse(rec.startedAt) > 3 * 3600e3) {
         rec.status = "awaiting_settle"; rec.turnsEndedAt = rec.turnsEndedAt || new Date().toISOString();
         alert(`multiturn ${rec.id} runner dead/stale; settle-watch taking over channel ${rec.channelId}`);
       }
+      // 0-receipt expired: handoff to ordinary timeout list
+      if (!jc?.claim && (rec.turnsDone ?? 0) < 2 && rec.endBlock && f.head > rec.endBlock) {
+        rec.status = "zero_receipt_handoff";
+        appendFileSync(`${BASE}/state/open-channels.txt`, rec.channelId + "\n");
+        log({ event: "zero_receipt_handoff", id: rec.id, channelId: rec.channelId, note: "expired, no claim; timeout list owns escrow, no void/pause" });
+        continue;
+      }
       if (rec.status === "force_settled") {
         if (rec.challengeEnd && f.head > Number(rec.challengeEnd) && (!rec.lastFinalizeAt || Date.now() - Date.parse(rec.lastFinalizeAt) > 600e3)) {
+          const gate = await settleFeeGate(api, pair, jc, rec.channelId);
+          log({ event: "settle_fee_gate", id: rec.id, phase: "finalize", ...gate });
+          if (!gate.ok) { alert(`multiturn ${rec.id} finalize fee gate: force+finalize est ${gate.sum?.toFixed(4) ?? gate.reason} > ${SETTLE_FEE_GATE} FLOP; NOT auto-submitting, journal claim kept for low-multiplier window`); continue; }
           rec.lastFinalizeAt = new Date().toISOString();
           try {
             const r = await withTxLock("finalize", () => chainClient.finalize(rec.channelId));
             rec.finalizeMinerPaid = (Number(r.minerPaid) / 1e18).toString();
             log({ event: "finalized", id: rec.id, minerPaid: rec.finalizeMinerPaid, txHash: r.txHash });
-            settleOutcome(rec, true, `finalize minerPaid=${rec.finalizeMinerPaid}`, Number(rec.finalizeMinerPaid));
+            await settleOutcome(rec, true, `finalize minerPaid=${rec.finalizeMinerPaid}`, Number(rec.finalizeMinerPaid), api, pair.address);
           } catch (e) { log({ event: "finalize_error", id: rec.id, message: String(e.message || e).slice(0, 300) }); }
         }
         continue;
@@ -363,7 +546,13 @@ async function watch() {
       if (rec.status === "awaiting_settle" && jc?.claim) {
         const closeAge = rec.closeAttemptedAt ? Date.now() - Date.parse(rec.closeAttemptedAt) : (rec.turnsEndedAt ? Date.now() - Date.parse(rec.turnsEndedAt) : 0);
         const blocksLeft = rec.endBlock ? rec.endBlock - f.head : Infinity;
-        if (closeAge > 20 * 60e3 || blocksLeft < 600) { // 20min miner grace, or <~30min to expiry (3s blocks)
+        if (closeAge > 20 * 60e3 || blocksLeft < 600) {
+          const gate = await settleFeeGate(api, pair, jc, rec.channelId);
+          log({ event: "settle_fee_gate", id: rec.id, phase: "forceSettle", ...gate });
+          if (!gate.ok) {
+            alert(`multiturn ${rec.id} forceSettle fee gate: force+finalize est ${gate.sum?.toFixed(4) ?? gate.reason} > ${SETTLE_FEE_GATE} FLOP; NOT auto-submitting, journal claim kept, cooperative settle only`);
+            continue;
+          }
           try {
             const r = await withTxLock("forceSettle", () => chainClient.forceSettle(jc.claim));
             rec.status = "force_settled"; rec.challengeEnd = r.challengeEnd.toString(); rec.forceSettleTx = r.txHash;

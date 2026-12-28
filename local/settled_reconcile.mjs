@@ -70,7 +70,7 @@ async function fromFlopscan() {
     return pickSettled(Array.isArray(d) ? d : d.data);
   }
   const url = `https://testnet.flopscan.io/api/compute-channels?agent=${ADDR}&limit=10`;
-  const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+  const res = await fetch(url, { signal: AbortSignal.timeout(15000), headers: { 'user-agent': 'flop-agent/1.0 (+https://github.com/Mooozii/flop-agent-code)' } });
   if (!res.ok) throw new Error(`flopscan HTTP ${res.status}`);
   const d = await res.json();
   const rows = Array.isArray(d) ? d : d.data;

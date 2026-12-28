@@ -7,7 +7,9 @@ Execution scripts for a FLOP Network Testnet agent: claim faucet FLOP, spend it 
 ## Files
 - `daily_run.sh` — 5-minute heartbeat: balance/fee checks, unlock single-turn spend, cycle lock, burn breaker, miner selection
 - `poll_claim.sh` + `claim_direct.mjs` + `sign_claim.mjs` — faucet claiming poll loop (same-nonce rotation)
-- `multiturn_run.mjs` — multi-turn long-session mint engine with settle-watch
+- `multiturn_run.mjs` — Batch B multi-turn engine: 100x cooperative-only settle, escrow 1.0 no topUp, settle fee gate 1.5, 12-turn prefill
+- `local/multiturn_pool.mjs` — dynamic qwen3-14b pool: flopscan cooperative-rate gates, kiyo gate, operator diversification
+- `local/multiturn_corpora.json` — rotating real long-text corpora (Wikipedia, CC BY-SA 4.0)
 - `local/channel_timeout.mjs` — timeout refund with fee/tip estimation and anti-double-submit guard
 - `local/tx_lock.mjs` — wallet transaction mutex
 - `local/fee_check.mjs` — fee multiplier + paymentInfo actual open-fee reader
@@ -30,3 +32,5 @@ Updated 2026-12-27: rpc420 fixes (session --rpc healthy endpoint, 420s confirmat
 Updated 2026-12-27: audit7 fixes (cause-priority classification, late settled reconciliation, exception consume-on-result + last-quota burn limit 1, chunked-parse guard, missing local files ip_cooldown/channel_discover/settled_reconcile).
 Updated 2026-12-28: refund era 64 (guard fallback birth+64), finalized-only tracking delete/expiry-prune (getFinalizedHead), refund confirm wait 240s inside outer 300s, channel_discover/settled_reconcile chain fallback via genesis-verified RPC failover.
 Updated 2026-12-28: leak fixes (timeout-killed session rc124/137/143 classification with balance recheck, grant clearing only on measured jump>=4.0 + txHash dedup in grant-accounting, late open-channel failed-burn backfill dedup by channelId, channel_discover default window 1800 blocks cap 7200).
+
+Updated 2026-12-28: Batch B code + dry-run (100x gate, dynamic pool, settle paymentInfo fee gate, 0-receipt handoff, maxDuration>3600 timeout exclusion). Dry-run note: kiyo success >=0.80 gate emptied the live pool (near-miss coop rates 0.94-1.0, kiyo 0.31-0.64); gate kept, decision pending before enabling.

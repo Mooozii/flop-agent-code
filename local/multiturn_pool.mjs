@@ -1,0 +1,324 @@
+// multiturn_pool.mjs — Batch B dynamic miner pool (2026-12-28).
+// Scans ALL qwen3-14b miners from operator tables + hayes directory +
+// guide entries (not a truncated candidate list): ready (info-proof
+// verified), min_escrow<=1.0, non-sslip, cap>=4000 (cap-history last5
+// >=3 at >=4000 + existing cap_ok screen). Reliability from flopscan
+// per-miner last-30 original cooperative stats (cache 1h, custom UA):
+// overall coop rate >=0.80; escrow [0.9,1.2] subset coop >=0.85 when
+// >=5 closed subset samples; kiyo success >=0.80 when sample>=5
+// (stale/absent kiyo does not gate, mirroring overlay rules);
+// rejecting fleets excluded (same-price dropped: miner last3>=2 or
+// fleet last10>=6, same rule as daily_run price_ok).
+// Ranking: freePlaces>=3 first, subset coop, typicalGn/cap; operator
+// diversification cap in top list + same-tier shuffle. Read-only:
+// no keystore, no signing, no txs. Endpoints are data, never trusted
+// for payment without info-proof genesis+account verification.
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const BASE = join(dirname(fileURLToPath(import.meta.url)), "..");
+const STATE = join(BASE, "state");
+const MODEL = "qwen/qwen3-14b";
+const GENESIS = "918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800";
+export const FLOPSCAN_UA = "flop-agent/1.0 (+https://github.com/Mooozii/flop-agent-code)";
+const CACHE_FILE = join(STATE, "multiturn-pool-cache.json");
+const CACHE_TTL_MS = 3600e3;
+
+const readJson = (p, dflt) => { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return dflt; } };
+const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
+
+export function operatorOf(endpoint) {
+  try {
+    const host = new URL(endpoint).hostname.toLowerCase();
+    const parts = host.split(".");
+    // registrable-ish domain: last 2 labels (m59.latent-financial.com ->
+    // latent-financial.com; edge-31.tensormesh.app -> tensormesh.app)
+    return parts.length >= 2 ? parts.slice(-2).join(".") : host;
+  } catch { return "unknown"; }
+}
+const SHARED_TUNNEL = ["trycloudflare.com", "duckdns.org", "runpod.net", "ngrok-free.app", "serveo.net", "loca.lt", "lhr.life"];
+export function fleetKey(endpoint) {
+  try {
+    const host = new URL(endpoint).hostname.toLowerCase();
+    if (SHARED_TUNNEL.some((d) => host === d || host.endsWith("." + d))) return null;
+    if (/^gc-\d+\./.test(host) && host.endsWith("tensormesh.app")) return "tensormesh-gc";
+    if (host.endsWith(".sslip.io")) {
+      const labels = host.slice(0, -".sslip.io".length).split(".");
+      const ipish = labels.filter((l) => /^\d+-\d+-\d+-\d+$/.test(l));
+      return "sslip:" + (ipish[0] || labels[labels.length - 1]);
+    }
+    const parts = host.split(".");
+    if (parts.length >= 3) return parts[0].replace(/\d+/g, "#") + "." + parts.slice(-2).join(".");
+    return parts.length >= 2 ? parts.slice(-2).join(".") : host;
+  } catch { return null; }
+}
+
+async function fetchJson(url, timeoutMs = 20000, headers = {}) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), headers: { "user-agent": FLOPSCAN_UA, ...headers } });
+  if (!r.ok) throw new Error(`HTTP ${r.status} ${url}`);
+  return r.json();
+}
+
+// Refresh operator tables when stale (>30m) so pool decisions never run
+// on hours-old min_escrow. Same sources as daily_run.sh spend branch.
+const EP_SOURCES = [
+  ["ep-live.json", "https://live.138-201-203-184.sslip.io/live"],
+  ["ep-flopmesh.json", "https://flopmesh.com/api/miners"],
+  ["ep-tensormesh.json", "https://edge-01.f.tensormesh.app/api/miners"],
+  ["ep-mintfleet.json", "https://flop.mintfleet.app/api/miners"],
+  ["ep-trackingport.json", "https://flop.trackingport.com/api/miners"],
+];
+export async function refreshTables(log = () => {}) {
+  const { statSync } = await import("node:fs");
+  for (const [file, url] of EP_SOURCES) {
+    const p = join(STATE, file);
+    let age = Infinity;
+    try { age = Date.now() - statSync(p).mtimeMs; } catch {}
+    if (age < 1800e3) continue;
+    try {
+      const d = await fetchJson(url, 25000);
+      writeFileSync(p, JSON.stringify(d));
+      log({ event: "pool_table_refresh", file });
+    } catch (e) { log({ event: "pool_table_refresh_failed", file, error: String(e.message || e).slice(0, 120) }); }
+  }
+}
+
+export async function refreshKiyo(log = () => {}) {
+  const cur = readJson(join(STATE, "kiyo-index.json"), {});
+  if (cur.generatedAt && Date.now() - Date.parse(cur.generatedAt) < 1800e3) return;
+  try {
+    const miners = {}; let generatedAt = null;
+    for (const path of ["/v1/route/best/qwen/qwen3-14b", "/v1/route/best"]) {
+      const d = await fetchJson("https://flop.kiyo-tech.com" + path, 15000);
+      generatedAt = d.generatedAt || generatedAt;
+      for (const c of d.candidates || []) if (c.account) miners[c.account] = { rank: c.rank, model: c.model, score: c.score, success: c.success, gn_per_sec: c.gn_per_sec, vs_model: c.vs_model, n_open: c.n_open };
+    }
+    const d = await fetchJson("https://flop.kiyo-tech.com/v1/miners", 20000);
+    generatedAt = d.generatedAt || generatedAt;
+    for (const m of d.miners || []) { const s = m.stats || {}; if (m.account && (s.n_open ?? 0) >= 5) miners[m.account] = { rank: m.rank, model: m.model, score: s.score, success: s.success, gn_per_sec: s.gn_per_sec, vs_model: s.vs_model, n_open: s.n_open }; }
+    if (Object.keys(miners).length) { writeFileSync(join(STATE, "kiyo-index.json"), JSON.stringify({ fetchedAt: Date.now() / 1000, generatedAt, miners })); log({ event: "pool_kiyo_refresh", miners: Object.keys(miners).length, generatedAt }); }
+  } catch (e) { log({ event: "pool_kiyo_refresh_failed", error: String(e.message || e).slice(0, 120) }); }
+}
+
+function entries() {
+  const out = [];
+  const push = (e) => { if (e.miner && e.endpoint && e.model === MODEL) out.push(e); };
+  for (const m of readJson(join(STATE, "ep-live.json"), {}).miners || [])
+    push({ miner: m.miner, endpoint: m.endpoint, model: m.model, minEscrow: num(m.min_escrow_flop), waiting: m.waiting ?? 0, inProgress: m.in_progress ?? 0, freePlaces: null, source: "live" });
+  for (const m of readJson(join(STATE, "ep-flopmesh.json"), {}).data || [])
+    push({ miner: m.miner, endpoint: m.endpoint, model: m.model, minEscrow: num(m.minEscrowFlop), waiting: m.waiting ?? 0, inProgress: m.in_progress ?? 0, freePlaces: num(m.capacity_free_slots), readyFlag: m.ready === true, source: "flopmesh" });
+  for (const m of readJson(join(STATE, "ep-tensormesh.json"), {}).data || [])
+    push({ miner: m.miner, endpoint: m.endpoint, model: m.model, minEscrow: num(m.minEscrowFlop), waiting: 0, inProgress: m.in_progress ?? 0, freePlaces: num(m.capacity_free_slots), readyFlag: m.ready === true, source: "tensormesh" });
+  const mf = readJson(join(STATE, "ep-mintfleet.json"), {});
+  for (const m of mf.data || mf.miners || [])
+    push({ miner: m.miner, endpoint: m.endpoint, model: m.model, minEscrow: num(m.min_escrow_flop ?? m.minEscrowFlop), waiting: m.waiting ?? 0, inProgress: m.in_progress ?? m.inProgress ?? 0, freePlaces: num(m.freeSlots ?? m.capacity_free_slots), readyFlag: m.ready === true, source: "mintfleet" });
+  for (const m of readJson(join(STATE, "ep-hayes.json"), {}).miners || [])
+    push({ miner: m.miner, endpoint: m.endpoint, model: m.model, minEscrow: num(m.minEscrowFlop), waiting: 0, inProgress: 0, freePlaces: null, accountId: m.account_id, source: "hayes" });
+  return out;
+}
+
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+function ss58Pubkey(addr) {
+  try {
+    let n = 0n;
+    for (const ch of addr) { const i = B58.indexOf(ch); if (i < 0) return null; n = n * 58n + BigInt(i); }
+    let hex = n.toString(16); if (hex.length % 2) hex = "0" + hex;
+    const raw = Buffer.from(hex, "hex");
+    const pad = addr.length - addr.replace(/^1+/, "").length;
+    const full = Buffer.concat([Buffer.alloc(pad), raw]);
+    return full.length >= 35 ? full.subarray(1, 33).toString("hex") : null;
+  } catch { return null; }
+}
+
+// info-proof ready check: ready==true AND genesis match AND account_id
+// == miner pubkey (third-party directory must not redirect escrow).
+export async function probeReady(c, timeoutMs = 6000) {
+  try {
+    const r = await fetch(c.endpoint.replace(/\/$/, "") + "/session/info-proof", {
+      method: "POST", signal: AbortSignal.timeout(timeoutMs),
+      headers: { "content-type": "application/json", "user-agent": FLOPSCAN_UA },
+      body: JSON.stringify({ challenge: randomBytes(32).toString("hex") }),
+    });
+    if (!r.ok) return false;
+    const j = await r.json();
+    if (j.ready !== true) return false;
+    const gh = String(j.genesis_hash || "").toLowerCase().replace(/^0x/, "");
+    if (gh !== GENESIS) return false;
+    const acct = String(j.account_id || "").toLowerCase().replace(/^0x/, "");
+    const want = ss58Pubkey(c.miner) || String(c.accountId || "").toLowerCase().replace(/^0x/, "");
+    return !!acct && (!want || acct === want);
+  } catch { return false; }
+}
+
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (i < items.length) { const k = i++; out[k] = await fn(items[k], k); }
+  }));
+  return out;
+}
+
+// flopscan per-miner last-30 original stats. Closed = settled/timedout;
+// coop rate = cooperative settled / closed. Right-censoring noted:
+// recent open rows are excluded from the denominator.
+export function coopStats(rows) {
+  let closed = 0, coop = 0, subClosed = 0, subCoop = 0;
+  const gns = [];
+  for (const r of rows || []) {
+    const escrow = num(r.escrow) !== null ? Number(r.escrow) / 1e18 : null;
+    const isSettled = r.status === "settled" || r.paymentStatus === "PAID";
+    const isClosed = isSettled || r.status === "timedout" || r.paymentStatus === "REFUNDED";
+    if (!isClosed) continue;
+    closed++;
+    const isCoop = isSettled && r.cooperative === true;
+    if (isCoop) coop++;
+    if (escrow !== null && escrow >= 0.9 && escrow <= 1.2) { subClosed++; if (isCoop) subCoop++; }
+    const gn = num(r.aggregateGn);
+    if (isSettled && gn > 0) gns.push(gn);
+  }
+  gns.sort((a, b) => a - b);
+  return {
+    closed, coop, coopRate: closed ? coop / closed : null,
+    subsetClosed: subClosed, subsetCoop: subCoop,
+    subsetRate: subClosed ? subCoop / subClosed : null,
+    typicalGn: gns.length ? gns[Math.floor(gns.length / 2)] : null,
+  };
+}
+
+async function flopscanStats(miner, cache) {
+  const hit = cache[miner];
+  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.stats;
+  let d;
+  try { d = await fetchJson(`https://testnet.flopscan.io/api/compute-channels?miner=${miner}&limit=30`, 15000); }
+  catch { await new Promise((r) => setTimeout(r, 1500)); d = await fetchJson(`https://testnet.flopscan.io/api/compute-channels?miner=${miner}&limit=30`, 15000); }
+  const rows = Array.isArray(d) ? d : d.data;
+  if (!Array.isArray(rows)) throw new Error("flopscan rows missing");
+  const stats = coopStats(rows);
+  cache[miner] = { at: Date.now(), stats };
+  return stats;
+}
+
+function capOk(hist, miner) {
+  const h = hist.miners?.[miner];
+  if (!h || (h.samples ?? 0) < 10) return { ok: false, cap: null, reason: "cap samples<10" };
+  const recent = h.recent || [];
+  const pos = recent.filter((r) => (r.cap ?? 0) >= 1000).length;
+  const pos5 = recent.slice(0, 5).filter((r) => (r.cap ?? 0) >= 1000).length;
+  const cap4k5 = recent.slice(0, 5).filter((r) => (r.cap ?? 0) >= 4000).length;
+  const cap = h.lastCap ?? null;
+  if (pos / Math.max(recent.length, 1) < 0.5) return { ok: false, cap, reason: "cap>=1000 <50%" };
+  if ((h.maxCap ?? 0) < 1000) return { ok: false, cap, reason: "maxCap<1000" };
+  if (pos5 < 3) return { ok: false, cap, reason: "capPos5<3" };
+  if (cap4k5 < 3) return { ok: false, cap, reason: "last5 cap>=4000 <3" };
+  return { ok: true, cap };
+}
+
+// Rejecting-fleet filter, same rule as daily_run price_ok: same-price
+// band [0.8,1.25]x escrow, dropped = cap0 or open/refunded; miner
+// last3>=2 dropped or fleet last10>=6 dropped => exclude.
+function rejecting(hist, c, escrow = 1.0) {
+  const dropped = (rows, n) => {
+    const band = (rows || []).filter((r) => typeof r.escrow === "number" && r.escrow >= escrow * 0.8 && r.escrow <= escrow * 1.25).slice(0, n);
+    return { n: band.length, d: band.filter((r) => (r.cap ?? 0) === 0 && (r.status === "open" || r.status === "refunded")).length };
+  };
+  const mh = hist.miners?.[c.miner];
+  if (mh?.recent) { const { n, d } = dropped(mh.recent, 3); if (n >= 2 && d >= 2) return `miner same-price dropped ${d}/${n}`; }
+  const fk = fleetKey(c.endpoint);
+  if (fk && hist.fleets?.[fk]) { const { n, d } = dropped(hist.fleets[fk], 10); if (n >= 6 && d >= 6) return `fleet ${fk} dropped ${d}/${n}`; }
+  return null;
+}
+
+export async function buildPool({ log = () => {}, exclude = new Set(), probe = true } = {}) {
+  await refreshTables(log);
+  const funnel = {};
+  let pool = entries();
+  funnel.entries = pool.length;
+  // dedupe by miner, lowest minEscrow wins, keep richest fields
+  const byMiner = new Map();
+  for (const e of pool) {
+    const cur = byMiner.get(e.miner);
+    if (!cur || (e.minEscrow ?? 999) < (cur.minEscrow ?? 999)) byMiner.set(e.miner, { ...cur, ...e, freePlaces: e.freePlaces ?? cur?.freePlaces ?? null });
+  }
+  pool = [...byMiner.values()].filter((c) => !exclude.has(c.miner));
+  funnel.deduped = pool.length;
+  pool = pool.filter((c) => c.minEscrow !== null && c.minEscrow <= 1.0);
+  funnel.minEscrowLe1 = pool.length;
+  pool = pool.filter((c) => !/sslip\.io/.test(c.endpoint));
+  funnel.nonSslip = pool.length;
+
+  const hist = readJson(join(STATE, "miner-cap-history.json"), { miners: {}, fleets: {} });
+  pool = pool.map((c) => ({ ...c, ...capOk(hist, c.miner), operator: operatorOf(c.endpoint) }))
+    .filter((c) => c.ok);
+  funnel.capOk4000 = pool.length;
+  pool = pool.filter((c) => !rejecting(hist, c));
+  funnel.nonRejecting = pool.length;
+
+  await refreshKiyo(log);
+  const kiyo = readJson(join(STATE, "kiyo-index.json"), {});
+  const kiyoFresh = kiyo.generatedAt && (Date.now() - Date.parse(kiyo.generatedAt) < 1800e3);
+  for (const c of pool) {
+    const k = kiyoFresh ? kiyo.miners?.[c.miner] : null;
+    c.kiyoSuccess = k && typeof k.success === "number" ? k.success : null;
+    c.kiyoN = k?.n_open ?? null;
+    c.kiyoGnPerSec = k?.gn_per_sec ?? null;
+  }
+  funnel.kiyoFresh = !!kiyoFresh;
+
+  if (probe) {
+    const ready = await mapLimit(pool, 16, (c) => probeReady(c));
+    pool = pool.filter((_, i) => ready[i]);
+  }
+  funnel.ready = pool.length;
+
+  // flopscan coop stats for survivors (cache 1h)
+  mkdirSync(STATE, { recursive: true });
+  const cache = readJson(CACHE_FILE, {});
+  const stats = await mapLimit(pool, 8, async (c) => {
+    try { return await flopscanStats(c.miner, cache); }
+    catch (e) { log({ event: "pool_flopscan_failed", miner: c.miner, error: String(e.message || e).slice(0, 100) }); return null; }
+  });
+  try { writeFileSync(CACHE_FILE, JSON.stringify(cache)); } catch {}
+  pool = pool.map((c, i) => ({ ...c, ...(stats[i] || { closed: 0, coopRate: null, subsetClosed: 0, subsetRate: null, typicalGn: null }) }));
+
+  const gated = [], nearMiss = [];
+  for (const c of pool) {
+    const reasons = [];
+    if (c.coopRate === null || c.closed < 5) reasons.push(`coop sample closed=${c.closed}<5`);
+    else if (c.coopRate < 0.80) reasons.push(`coop ${(c.coopRate).toFixed(3)}<0.80`);
+    if (c.subsetClosed >= 5 && (c.subsetRate ?? 0) < 0.85) reasons.push(`subset coop ${(c.subsetRate ?? 0).toFixed(3)}<0.85 (n=${c.subsetClosed})`);
+    if (c.kiyoSuccess !== null && (c.kiyoN ?? 0) >= 5 && c.kiyoSuccess < 0.80) reasons.push(`kiyo ${c.kiyoSuccess.toFixed(3)}<0.80 (n=${c.kiyoN})`);
+    (reasons.length ? nearMiss : gated).push({ ...c, gateReasons: reasons });
+  }
+  funnel.gated = gated.length;
+
+  const rank = (a, b) =>
+    ((b.freePlaces ?? 0) >= 3) - ((a.freePlaces ?? 0) >= 3) ||
+    (b.subsetRate ?? b.coopRate ?? 0) - (a.subsetRate ?? a.coopRate ?? 0) ||
+    (b.typicalGn ?? 0) - (a.typicalGn ?? 0) ||
+    (b.cap ?? 0) - (a.cap ?? 0);
+  gated.sort(rank); nearMiss.sort(rank);
+
+  // Operator diversification: cap any operator at ceil(top/2) of the
+  // first 10 slots when alternatives exist; same-tier head shuffle.
+  const diversified = [];
+  const perOp = {};
+  const capPerOp = Math.max(2, Math.ceil(Math.min(gated.length, 10) / 2));
+  for (const c of gated) {
+    if (diversified.length < 10 && (perOp[c.operator] || 0) >= capPerOp && gated.some((x) => !diversified.includes(x) && (perOp[x.operator] || 0) < capPerOp)) continue;
+    diversified.push(c); perOp[c.operator] = (perOp[c.operator] || 0) + 1;
+  }
+  for (const c of gated) if (!diversified.includes(c)) diversified.push(c);
+  // shuffle same-tier head (free>=3 band, subset rate within 0.03)
+  if (diversified.length >= 2) {
+    const head = diversified.filter((c) => (c.freePlaces ?? 0) >= 3 && Math.abs((c.subsetRate ?? c.coopRate ?? 0) - (diversified[0].subsetRate ?? diversified[0].coopRate ?? 0)) <= 0.03);
+    for (let i = head.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const a = diversified.indexOf(head[i]), b = diversified.indexOf(head[j]);
+      [diversified[a], diversified[b]] = [diversified[b], diversified[a]];
+    }
+  }
+  return { pool: diversified, nearMiss, funnel };
+}

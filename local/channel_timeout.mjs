@@ -322,8 +322,8 @@ try {
     // channels — settle-watch forceSettles them; heartbeat timeout voided
     // the 2026-12-18 test mint. Defense in depth: runner never tracks them.
     const MT_FILE = join(BASE, 'state', 'multiturn', 'channels.json');
-    let mtIds = new Set();
-    if (existsSync(MT_FILE)) { try { mtIds = new Set(JSON.parse(readFileSync(MT_FILE, 'utf8')).map((c) => c.channelId).filter(Boolean)); } catch (_) {} }
+    let mtIds = new Set(); let zeroReceiptIds = new Set();
+    if (existsSync(MT_FILE)) { try { const mt = JSON.parse(readFileSync(MT_FILE, 'utf8')); mtIds = new Set(mt.filter((c) => c.status !== 'zero_receipt_handoff').map((c) => c.channelId).filter(Boolean)); zeroReceiptIds = new Set(mt.filter((c) => c.status === 'zero_receipt_handoff').map((c) => c.channelId).filter(Boolean)); } catch (_) {} }
     const filtered = ids.filter((id) => !mtIds.has(id));
     if (filtered.length !== ids.length) console.log(`excluded ${ids.length - filtered.length} multi-turn channel(s) from timeout recovery`);
     ids.length = 0; ids.push(...filtered);
@@ -341,6 +341,12 @@ try {
         continue; }
       const openedAt = ch.openedAt.toNumber();
       const maxDuration = ch.sla.maxDuration.toNumber();
+      // Batch B structural exclusion: maxDuration >3600 blocks is a
+      // multi-turn window (single-turn max ~1200); never timeout it
+      // here even if tracking lists disagree — settle-watch owns it.
+      // 0-receipt handoff channels are the exception: they are in
+      // multiturn channels.json with status zero_receipt_handoff.
+      if (maxDuration > 3600 && !zeroReceiptIds.has(channelId)) { console.log(`tracked channel ${channelId} maxDuration=${maxDuration}>3600 multi-turn window; excluding from timeout recovery`); keep.push(channelId); continue; }
       const escrow = Number(BigInt(ch.escrow.toString())) / 1e18;
       console.log(`${ackDeadline !== null ? 'pendingAck' : 'open'} channel ${channelId} miner=${ch.miner.toString()} escrow=${escrow} openedAt=${openedAt} maxDuration=${maxDuration}${ackDeadline !== null ? ` ackDeadline=${ackDeadline}` : ''} head=${head} ageBlocks=${head - openedAt}`);
       if (!isExpired(ch, head)) { console.log('  not expired yet; leaving it'); keep.push(channelId); continue; }

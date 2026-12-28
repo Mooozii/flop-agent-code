@@ -16,8 +16,10 @@
   "hardReserveFlop": 1.5,
   "multiTurn": {
     "escrowFlop": 1.0,
-    "feeGateX": 50,
-    "maxTokens": 1024,
+    "feeGateX": 100,
+    "maxFeeMultiplierRaw": "100n*10n**18n",
+    "maxTokens": 256,
+    "warmupMaxTokens": 64,
     "minBalanceToOpen": 15,
     "minRate": 4000,
     "parallelRamp": [
@@ -25,8 +27,35 @@
       2
     ],
     "rampSettledPaidRequired": 2,
-    "turns": 32,
-    "windowSeconds": 14400
+    "rampVoucherIncreaseRequired": 2,
+    "turns": 13,
+    "windowSeconds": 14400,
+    "topUp": "forbidden (max=min=budget=1.0, beforeSpend refuses topUp)",
+    "settleFeeGateFlop": 1.5,
+    "settleMode": "cooperative only; forceSettle/finalize paymentInfo sum>1.5 never auto-submit",
+    "pool": {
+      "model": "qwen/qwen3-14b",
+      "minEscrowMax": 1.0,
+      "nonSslip": true,
+      "capMin": 4000,
+      "coopRateMin": 0.8,
+      "subsetEscrowBand": [
+        0.9,
+        1.2
+      ],
+      "subsetRateMin": 0.85,
+      "subsetMinClosed": 5,
+      "kiyoSuccessMin": 0.8,
+      "kiyoMinSample": 5,
+      "flopscanCacheHours": 1,
+      "rank": "freePlaces>=3, subset coop, typicalGn/cap; operator cap + same-tier shuffle"
+    },
+    "prefill": {
+      "corpora": 24,
+      "corpusChars": "~48k assembled (~12k tokens) rotating real long texts",
+      "slowTurnSecs": 150,
+      "contextMarginTokens": 1500
+    }
   },
   "note": "Single source for numeric rules. Scripts do NOT read this yet (conservative); check_config.sh lints script constants against it. Change here + scripts together, then run check_config.sh and self_test.sh.",
   "reserveBufferFlop": 0.02,
@@ -130,7 +159,7 @@
   },
   "supplement20261225": {
     "grantVsRefund": "daily grant detection delta>=4.0 (grant5/refill>=10); refund-sized jump 0.5-4.0 does not clear pending nonce/cycle lock; poll GRANT LANDED authoritative, resets cycle+failed-burn counter",
-    "fundPriority": "balance<15: 100% minimal unlock rolling, no multi-turn (MIN_BALANCE=15); >=15 surplus multi-turn per existing 50x/survival rules",
+    "fundPriority": "balance<15: 100% minimal unlock rolling, no multi-turn (MIN_BALANCE=15); >=15 Batch B multi-turn 100x cooperative-only + survival floor",
     "grantLoop": "grant landing clears cycle lock + failed-burn counter before fee eval; next heartbeat (or same run) attempts next minimal unlock; no new loops/frequency"
   },
   "supp4": {
@@ -140,7 +169,7 @@
     "refundFeeIncludesTip": true,
     "capRecentHealth": "last5 >=3 cap>=1000",
     "promptTopics": "8-topic research pool rotated per attempt",
-    "phase2Notes": "multi-turn 50x gate + min15 unchanged now; Phase2: measure forceSettle+finalize fee before 100x surplus line, context85%/0.95 allowance early close + turn>=2 error close, 0-receipt timeout recycle, window>3600s timeout exclusion",
+    "phase2Notes": "Batch B landed 2026-12-28 code+dry-run only (enabled absent): 100x gate, escrow1.0 no topUp, settle fee gate 1.5, dynamic pool, 12-turn prefill, 0-receipt handoff, maxDuration>3600 timeout exclusion",
     "candidateFilter": "cheap escrow max(0.55,min_escrow+0.02) <= min(1.0, bal-floor-liveFee-tip); else fallback escrow <= min(2.02, bal-fee-tip-0.25) cheapest min_escrow first, never rescue (review1); unlock floor 0.25",
     "rescueTrigger": "only when bal < 0.55+fee+tip+0.25 and mult<=35, escrow 0.52 last resort",
     "capacityClassification": "capacity-full: 1h miner cooldown, not consecutive-failure count; counts in burn breaker + 24h failed-burn cap"

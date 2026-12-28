@@ -271,6 +271,12 @@ def discover_recent(opened_block, fin_head, recent=1800):
     # Recency guard mirror: ancient index opens never newly tracked
     return opened_block is not None and opened_block >= fin_head - recent
 
+def settle_gate(force_fee, finalize_fee): return force_fee + finalize_fee <= 1.5
+def pool_gate(coop, closed, subset, subset_n, kiyo, kiyo_n):
+    if closed < 5 or coop < 0.80: return False
+    if subset_n >= 5 and subset < 0.85: return False
+    if kiyo is not None and kiyo_n >= 5 and kiyo < 0.80: return False
+    return True
 cases = [
     ('bal5 @70x single opens (newcomer grant)', single_open(5, 70), True),
     ('bal3.3 @70x single holds', single_open(3.3, 70), False),
@@ -284,8 +290,15 @@ cases = [
     ('bal15 @50x multi opens (fund priority boundary)', multi_open(15, 50), True),
     ('bal14.99 @50x multi holds', multi_open(14.99, 50), False),
     ('bal9.9 @10x multi holds (min balance)', multi_open(9.9, 10), False),
-    ('bal100 @51x multi holds (gate)', multi_open(100, 51), False),
-    ('bal100 @100x multi holds', multi_open(100, 100), False),
+    ('bal100 @51x multi opens BatchB', multi_open(100, 51), True),
+    ('bal100 @100x multi opens BatchB', multi_open(100, 100), True),
+    ('bal22 @100x multi opens BatchB', multi_open(22.018, 100), True),
+    ('bal100 @101x multi holds gate', multi_open(100, 101), False),
+    ('batchB settle gate 8.447 refuses', settle_gate(1.022746, 7.424413), False),
+    ('batchB settle gate low mult allows', settle_gate(0.2, 1.0), True),
+    ('batchB pool kiyo 0.62 refuses', pool_gate(1.0, 11, 1.0, 6, 0.62, 166), False),
+    ('batchB pool all gates pass', pool_gate(0.94, 18, 1.0, 14, 0.85, 50), True),
+    ('batchB pool subset 0.8 refuses', pool_gate(0.9, 20, 0.8, 10, 0.9, 50), False),
     # Top-fee unlock simulations (design rule)
     ('unlock newcomer5 @100x direct attempt1 opens (3.23<3.79 floor exempt)', top_open(5, 100, 0, 0), True),
     ('unlock newcomer5 burn->3.81 attempt2 opens', top_open(3.81, 100, 1, 1), True),
