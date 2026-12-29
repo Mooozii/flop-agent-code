@@ -15,7 +15,11 @@
 // fleet last10>=6, same rule as daily_run price_ok).
 // Ranking: freePlaces>=3 first, subset coop, kiyoSuccess (sort-only),
 // typicalGn/cap; operator
-// diversification cap in top list + same-tier shuffle. Read-only:
+// diversification cap in top list + same-tier shuffle. Direct
+// info-proof probing runs only on the ranked gated head (batches
+// of 4, max 10, early stop at 4 ready+enclaveKey) and random
+// tunnel domains are filtered at entries; never blind-scan the
+// whole network. Read-only:
 // no keystore, no signing, no txs. Endpoints are data, never trusted
 // for payment without info-proof genesis+account verification.
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
@@ -45,6 +49,17 @@ export function operatorOf(endpoint) {
   } catch { return "unknown"; }
 }
 const SHARED_TUNNEL = ["trycloudflare.com", "duckdns.org", "runpod.net", "ngrok-free.app", "serveo.net", "loca.lt", "lhr.life"];
+// Temporary random-tunnel endpoints: every restart mints a fresh
+// random subdomain, so probing them pops endless new-domain
+// approvals and the endpoint is gone before settlement anyway.
+// Filtered right after entries(), before any direct contact.
+export const RANDOM_TUNNEL = ["trycloudflare.com", "ngrok-free.app", "loca.lt", "lhr.life", "serveo.net"];
+export function isRandomTunnel(endpoint) {
+  try {
+    const host = new URL(endpoint).hostname.toLowerCase();
+    return RANDOM_TUNNEL.some((d) => host === d || host.endsWith("." + d));
+  } catch { return false; }
+}
 export function fleetKey(endpoint) {
   try {
     const host = new URL(endpoint).hostname.toLowerCase();
@@ -283,6 +298,8 @@ export async function buildPool({ log = () => {}, exclude = new Set(), probe = t
   const funnel = {};
   let pool = entries();
   funnel.entries = pool.length;
+  pool = pool.filter((c) => !isRandomTunnel(c.endpoint));
+  funnel.nonRandomTunnel = pool.length;
   // dedupe by miner, lowest minEscrow wins, keep richest fields
   const byMiner = new Map();
   for (const e of pool) {
@@ -316,15 +333,12 @@ export async function buildPool({ log = () => {}, exclude = new Set(), probe = t
   }
   funnel.kiyoFresh = !!kiyoFresh;
 
-  if (probe) {
-    const infos = await mapLimit(pool, 16, (c) => probeInfo(c));
-    pool = pool.filter((c, i) => {
-      c.enclaveKey = infos[i].enclaveKey;
-      return infos[i].ready && !!infos[i].enclaveKey;
-    });
-  }
-  funnel.ready = pool.length;
-  funnel.enclaveKeyOk = pool.filter((c) => !!c.enclaveKey).length;
+  // Direct miner probeInfo runs LAST (after catalog / escrow-rate /
+  // flopscan coop+subset hard gates and ranking, below), batched
+  // with early stop. Probing every survivor up front touched
+  // dozens of miner domains per heartbeat for candidates the hard
+  // gates then discarded anyway. Gates themselves are unchanged;
+  // ready+enclaveKey is still required to enter the final pool.
 
   // flopscan coop stats for survivors (cache 1h)
   mkdirSync(STATE, { recursive: true });
@@ -358,7 +372,7 @@ export async function buildPool({ log = () => {}, exclude = new Set(), probe = t
     if (c.minEscrow === null && !(c.subsetClosed >= 5 && (c.subsetRate ?? 0) >= 0.85)) reasons.push(`min_escrow unknown, no escrow~1.0 subset proof (n=${c.subsetClosed})`);
     (reasons.length ? nearMiss : gated).push({ ...c, gateReasons: reasons });
   }
-  funnel.gated = gated.length;
+  funnel.gatedPreProbe = gated.length;
   funnel.maxEscrowRate = maxEscrowRate;
   funnel.escrowWindowOk = pool.filter((c) => !maxEscrowRate || (c.cap ?? 0) <= maxEscrowRate).length;
 
@@ -389,5 +403,30 @@ export async function buildPool({ log = () => {}, exclude = new Set(), probe = t
       [diversified[a], diversified[b]] = [diversified[b], diversified[a]];
     }
   }
-  return { pool: diversified, nearMiss, funnel };
+
+  // Limited early-stop probe of the ranked gated head only:
+  // batches of 4, at most 10 probed, stop once 4 are ready with a
+  // valid enclaveKey. Session attempts re-probe per attempt and at
+  // beforeSpend, so 4 launchable candidates are ample for
+  // parallel 1-2; unprobed tail is NOT admitted (unprobed != ready).
+  let finalPool = diversified;
+  funnel.probed = 0;
+  if (probe) {
+    const readyPool = [];
+    const head = diversified.slice(0, 10);
+    for (let i = 0; i < head.length && readyPool.length < 4; i += 4) {
+      const batch = head.slice(i, i + 4);
+      const infos = await mapLimit(batch, 4, (c) => probeInfo(c));
+      funnel.probed += batch.length;
+      batch.forEach((c, k) => {
+        c.enclaveKey = infos[k].enclaveKey;
+        if (infos[k].ready && infos[k].enclaveKey) readyPool.push(c);
+      });
+    }
+    finalPool = readyPool;
+  }
+  funnel.ready = finalPool.length;
+  funnel.enclaveKeyOk = finalPool.filter((c) => !!c.enclaveKey).length;
+  funnel.gated = finalPool.length;
+  return { pool: finalPool, nearMiss, funnel };
 }

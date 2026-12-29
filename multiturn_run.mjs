@@ -345,6 +345,17 @@ async function checkInner(dry) {
     setTipEnv(f.multX);
     const lim = slotLimit(f.balance), act = activeCount();
     log({ event: "check", multX: f.multX, balance: f.balance, head: f.head, streak: r.streak, voucherStreak: r.voucherStreak ?? 0, slotLimit: lim, active: act, dry, enabled: existsSync(`${MT}/enabled`) });
+    // Early exit BEFORE buildPool (non-dry only): when fee/balance/
+    // reserve/slots already forbid launching, never probe miners.
+    // Probing dozens of miner domains every heartbeat only pops
+    // domain-approval prompts and burns ~40s for a certain skip.
+    // Dry-run keeps full pool diagnostics. Gates unchanged.
+    if (!dry) {
+      if (f.multX > FEE_GATE_X) { log({ event: "check_skip", reason: `fee gate: multiplier ${f.multX}x > ${FEE_GATE_X}x (early, no pool probe)` }); return; }
+      if (f.balance < MIN_BALANCE) { log({ event: "check_skip", reason: `balance ${f.balance} <${MIN_BALANCE} (early, no pool probe)` }); return; }
+      if (!reserveOk(f)) { log({ event: "check_skip", reason: `survival floor ${survivalFloor(f).toFixed(4)} would break: projected ${projectedAfterOpen(f).toFixed(4)} (early, no pool probe)` }); return; }
+      if (act >= lim) { log({ event: "check_skip", reason: `slots full ${act}/${lim} (early, no pool probe)` }); return; }
+    }
     const { pool, nearMiss, funnel } = await buildPool({ log, exclude: new Set(channels().filter((c) => ACTIVE.includes(c.status)).map((c) => c.miner)), maxEscrowRate: await maxEscrowRate(api) });
     log({ event: "pool_funnel", ...funnel });
     log({ event: "pool_top10", candidates: pool.slice(0, 10).map(poolRow) });
@@ -353,8 +364,11 @@ async function checkInner(dry) {
       // Read-only diagnostics even when gates empty the pool: escrow
       // window + enclaveKey for gated candidates, else near-miss
       // candidates that fit the escrow-window rate bound.
+      // nearMiss candidates are no longer probed (probe runs only on
+      // gated head, early-stop), so they carry no enclaveKey; the
+      // escrow-window diagnostic itself needs only miner+cap.
       const diag = pool.length ? pool.slice(0, 3)
-        : nearMiss.filter((c) => c.enclaveKey && (!funnel.maxEscrowRate || (c.cap ?? 0) <= funnel.maxEscrowRate)).slice(0, 3);
+        : nearMiss.filter((c) => !funnel.maxEscrowRate || (c.cap ?? 0) <= funnel.maxEscrowRate).slice(0, 3);
       for (const c of diag) {
         try { log({ event: "escrow_plan_dry_run", source: pool.length ? "gated" : "nearMiss-diagnostic", enclaveKey: c.enclaveKey ?? null, ...(await escrowWindowPlan(api, c.miner, c.cap)) }); }
         catch (e) { log({ event: "escrow_plan_dry_run_skip", miner: c.miner, enclaveKey: c.enclaveKey ?? null, error: String(e.message || e).slice(0, 300) }); }
@@ -362,10 +376,7 @@ async function checkInner(dry) {
       log({ event: "dry_run_no_launch", gated: pool.length, nearMiss: nearMiss.length });
       return;
     }
-    if (f.multX > FEE_GATE_X) { log({ event: "check_skip", reason: `fee gate: multiplier ${f.multX}x > ${FEE_GATE_X}x` }); return; }
-    if (f.balance < MIN_BALANCE) { log({ event: "check_skip", reason: `balance ${f.balance} <${MIN_BALANCE}` }); return; }
-    if (!reserveOk(f)) { log({ event: "check_skip", reason: `survival floor ${survivalFloor(f).toFixed(4)} would break: projected ${projectedAfterOpen(f).toFixed(4)}` }); return; }
-    if (act >= lim) { log({ event: "check_skip", reason: `slots full ${act}/${lim}` }); return; }
+    // fee/balance/reserve/slot gates already enforced pre-buildPool.
     if (!pool.length) { log({ event: "check_skip", reason: "dynamic pool empty after hard gates (see pool_near_miss_top10)" }); return; }
     log({ event: "check_ok", miner: pool[0].miner, endpoint: pool[0].endpoint, cap: pool[0].cap, operator: pool[0].operator, enclaveKey: pool[0].enclaveKey ?? null });
     // Re-verify slots under the launch lock immediately before

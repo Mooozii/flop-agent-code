@@ -298,6 +298,25 @@ def mt_session_duplicate(earlier_running_alive, slot_limit):
 def mt_stale_running(status, pid_alive, channel_id, age_secs):
     # Mirror cleanStaleRunning/activeCount stale rule.
     return status == 'running' and not pid_alive and not channel_id and age_secs > 120
+def mt_check_early_skip(dry, mult, bal, reserve_ok, act, lim):
+    # Mirror checkInner non-dry early exit before buildPool.
+    if dry: return None
+    if mult > 100: return 'fee'
+    if bal < 15: return 'balance'
+    if not reserve_ok: return 'reserve'
+    if act >= lim: return 'slots'
+    return None
+def probe_batch_count(ready_flags, batch, max_probe, want):
+    # Mirror batched early-stop probing (pool: 4/10/4, single: 4/12/5).
+    probed = ready = 0
+    head = ready_flags[:max_probe]
+    for i in range(0, len(head), batch):
+        if ready >= want: break
+        chunk = head[i:i+batch]; probed += len(chunk); ready += sum(chunk)
+    return (probed, ready)
+def is_random_tunnel_mirror(host):
+    return any(host == d or host.endswith('.' + d) for d in
+               ('trycloudflare.com','ngrok-free.app','loca.lt','lhr.life','serveo.net'))
 cases = [
     ('bal5 @70x single opens (newcomer grant)', single_open(5, 70), True),
     ('bal3.3 @70x single holds', single_open(3.3, 70), False),
@@ -586,6 +605,21 @@ cases = [
     ('mt stale live pid never cleaned', mt_stale_running('running', True, None, 3600), False),
     ('mt stale channel-bearing left to watch', mt_stale_running('running', False, '0xabc', 3600), False),
     ('mt stale young record not cleaned', mt_stale_running('running', False, None, 60), False),
+    ('mt check bal<15 early skip no probe', mt_check_early_skip(False, 100, 14.132, True, 0, 0), 'balance'),
+    ('mt check fee>100 early skip', mt_check_early_skip(False, 101, 20, True, 0, 1), 'fee'),
+    ('mt check reserve early skip', mt_check_early_skip(False, 100, 20, False, 0, 1), 'reserve'),
+    ('mt check slots full early skip', mt_check_early_skip(False, 100, 20, True, 1, 1), 'slots'),
+    ('mt check all gates pass builds pool', mt_check_early_skip(False, 100, 20, True, 0, 1), None),
+    ('mt dry-run never early skips', mt_check_early_skip(True, 100, 14.132, True, 0, 0), None),
+    ('pool probe 4 ready first batch stops', probe_batch_count([1]*20, 4, 10, 4), (4, 4)),
+    ('pool probe max10 when none ready', probe_batch_count([0]*20, 4, 10, 4), (10, 0)),
+    ('pool probe second batch reaches 4', probe_batch_count([1,1,0,0,1,1,0,0,1,1], 4, 10, 4), (8, 4)),
+    ('single probe 5 ready stops at 8', probe_batch_count([1]*20, 4, 12, 5), (8, 8)),
+    ('single probe max12 when none ready', probe_batch_count([0]*40, 4, 12, 5), (12, 0)),
+    ('random tunnel trycloudflare filtered', is_random_tunnel_mirror('abc-def.trycloudflare.com'), True),
+    ('random tunnel ngrok/loca/lhr/serveo filtered', [is_random_tunnel_mirror(h) for h in ('x.ngrok-free.app','a.loca.lt','a.lhr.life','a.serveo.net')], [True]*4),
+    ('normal miner domain not filtered', is_random_tunnel_mirror('m59.latent-financial.com'), False),
+    ('lookalike domain not filtered', is_random_tunnel_mirror('eviltrycloudflare.com'), False),
 
 ]
 bad = 0

@@ -13,6 +13,20 @@ Read-only: no keystore, no transactions.
 """
 import json, os, random, sys, urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse
+
+# Temporary random-tunnel endpoints mint a fresh random subdomain
+# on every restart; probing them pops endless new-domain approvals
+# and the endpoint rarely survives to settlement. Drop them before
+# any direct contact (same list as multiturn_pool RANDOM_TUNNEL).
+RANDOM_TUNNEL = ("trycloudflare.com", "ngrok-free.app", "loca.lt",
+                 "lhr.life", "serveo.net")
+def is_random_tunnel(endpoint):
+    try:
+        host = (urlparse(endpoint).hostname or "").lower()
+    except Exception:
+        return False
+    return any(host == d or host.endswith("." + d) for d in RANDOM_TUNNEL)
 
 path = sys.argv[1]
 top_n = int(sys.argv[2]) if len(sys.argv) > 2 else 15
@@ -53,17 +67,26 @@ def probe(c):
     except Exception:
         return False
 
-# Probe up to 40 (spend loop tries at most 5; pre-probe order already ranks
-# recent settlers first) and KEEP ONLY ready miners. Fix 2026-12-10: the
-# first version only re-ranked, so a not-ready miner could still be spent
-# on when no candidate was ready — contradicting the approved
-# "only pick ready miners" logic. Unprobed tail is dropped for the same
-# reason: unprobed is not ready.
-head = cands[:max(top_n, 40)]
-with ThreadPoolExecutor(max_workers=8) as ex:
-    for c, ready in zip(head, ex.map(probe, head)):
-        c["ready"] = ready
-head = [c for c in head if c.get("ready")]
+# Limited early-stop probe (2026-12-29): candidates arrive already
+# cap-screened and reliability-ranked by daily_run, and the spend
+# loop tries at most 5, so probe in batches of 4, at most 12 total,
+# and stop once 5 are ready. Blind-probing 40 miner domains every
+# heartbeat only pops domain-approval prompts. KEEP ONLY ready
+# miners (2026-12-10 fix): a not-ready miner must never be spent
+# on; unprobed tail is dropped for the same reason.
+cands = [c for c in cands if not is_random_tunnel(c.get("endpoint") or "")]
+head = []
+probed = 0
+for i in range(0, min(len(cands), 12), 4):
+    if len(head) >= 5:
+        break
+    batch = cands[i:i + 4]
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for c, ready in zip(batch, ex.map(probe, batch)):
+            c["ready"] = ready
+    probed += len(batch)
+    head.extend(c for c in batch if c.get("ready"))
+print(f"probe: probed {probed} candidates (batch 4, max 12, early stop at 5 ready)")
 
 def key(c):
     # Batch1/supp4: mirror daily_run.sh unlock reliability ranking (single
