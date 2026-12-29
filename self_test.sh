@@ -151,7 +151,7 @@ def zombie_bare502_after(events):
     return n
 def zombie_rotate(accepted_age_s, bare502, balance, balance_at_accept, busy=False):
     if busy: return False
-    return accepted_age_s > 1800 and bare502 >= 5 and balance is not None and balance_at_accept is not None and balance <= balance_at_accept + 0.01
+    return accepted_age_s > 300 and bare502 >= 5 and balance is not None and balance_at_accept is not None and balance <= balance_at_accept + 0.01
 def price_ok_mirror(recent, escrow, fleet_rows=None):
     if not recent: return True
     def dropped(rows, n):
@@ -441,8 +441,8 @@ cases = [
     ('fix6 inclusion State already discarded unresolved-stop', inclusion_fate('State already discarded'), 'unresolved-stop'),
     ('fix6 capacity not inclusion-fate', inclusion_fate('MinerCapacityFullyReserved'), None),
     ('fix6 OfferNonceUsed not inclusion-fate', inclusion_fate('OfferNonceUsed'), None),
-    ('batchA zombie rotate all conditions', zombie_rotate(1900,5,3.67,3.67), True),
-    ('batchA zombie no rotate <30min', zombie_rotate(1700,9,3.67,3.67), False),
+    ('batchA zombie rotate all conditions', zombie_rotate(400,5,3.67,3.67), True),
+    ('batchA zombie no rotate <5min', zombie_rotate(200,9,3.67,3.67), False),
     ('batchA zombie no rotate <5 bare502', zombie_rotate(3600,4,3.67,3.67), False),
     ('batchA zombie no rotate balance increased', zombie_rotate(3600,9,8.67,3.67), False),
     ('batchA zombie no rotate unknown balance', zombie_rotate(3600,9,None,3.67), False),

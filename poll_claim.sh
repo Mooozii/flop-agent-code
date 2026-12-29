@@ -354,7 +354,7 @@ except Exception: print('?')" 2>/dev/null)
 BAL_LAST=""
 # Batch A zombie-202 nonce rotation: state/zombie-202.json tracks per-nonce
 # acceptedAt (first 202 pending), bare502 count since last pending/paid,
-# balanceAtAccept. Rotate to a higher nonce ONLY if accepted >30min AND
+# balanceAtAccept. Rotate to a higher nonce ONLY if accepted >5min (300s) AND
 # >=5 bare HTTP 502 AND no pending/paid seen since acceptance streak AND
 # balance known and not increased. faucet_busy (not forwarded) leaves the
 # bare502 streak unchanged and never rotates. Unknown balance = never
@@ -389,7 +389,7 @@ elif out.get('success') or out.get('txHash') or out.get('status')=='paid':
     d={'nonce':nonce,'acceptedAt':None,'bare502':0,'balanceAtAccept':None,'lastPendingAt':None}
 tmp=path+'.tmp'; json.dump(d,open(tmp,'w')); os.replace(tmp,path)
 # rotation gate: all conditions, fail closed on unknown balance
-if (d.get('acceptedAt') and now-int(d['acceptedAt'])>1800 and int(d.get('bare502') or 0)>=5
+if (d.get('acceptedAt') and now-int(d['acceptedAt'])>300 and int(d.get('bare502') or 0)>=5
     and bal is not None and d.get('balanceAtAccept') is not None
     and bal<=float(d['balanceAtAccept'])+0.01):
     new_nonce=max(now*1000,int(nonce)+1)
@@ -469,21 +469,21 @@ while true; do
     sleep 10
     continue
   fi
-  # FIX6 two-step zombie rotation: if accepted>30min and bare502>=5,
+  # FIX6 two-step zombie rotation: if accepted>5min (300s) and bare502>=5,
   # refresh balance live first (BAL_LAST lags up to 20 attempts; a grant
   # landed 2min ago must block rotation), then let zombie_update decide.
   if python3 -c "
 import json,time,os
 try: d=json.load(open('$STATE/zombie-202.json'))
 except Exception: raise SystemExit(1)
-raise SystemExit(0 if d.get('acceptedAt') and time.time()-int(d['acceptedAt'])>1800 and int(d.get('bare502') or 0)>=5 else 1)" 2>/dev/null; then
+raise SystemExit(0 if d.get('acceptedAt') and time.time()-int(d['acceptedAt'])>300 and int(d.get('bare502') or 0)>=5 else 1)" 2>/dev/null; then
     log "zombie-202 pre-rotation: refreshing balance live before rotation decision"
     check_balance
   fi
   ZOMBIE_OUT=$(zombie_update "$OUT")
   case "$ZOMBIE_OUT" in
     ROTATE:*)
-      log "ZOMBIE 202 ROTATION: nonce $NONCE accepted >30min with >=5 bare 502, no pending/paid, balance not increased; rotating to ${ZOMBIE_OUT#ROTATE:} (state/zombie-202.json)"
+      log "ZOMBIE 202 ROTATION: nonce $NONCE accepted >5min with >=5 bare 502, no pending/paid, balance not increased; rotating to ${ZOMBIE_OUT#ROTATE:} (state/zombie-202.json)"
       NONCE="${ZOMBIE_OUT#ROTATE:}" ;;
   esac
   REASON=$(echo "$OUT$ERR" | grep -oE '"reason": *"[^"]+"' | head -1)

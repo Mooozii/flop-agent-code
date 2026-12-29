@@ -90,7 +90,7 @@ chk('batchA rpc wired fee/timeout/mt', 'connectApi' in fee and 'connectApi' in t
 chk('batchA spreadLeaders shuffle', 'spreadLeaders' in probe and 'FLOP_PROBE_SEED' in probe and 'genesis_hash' in probe and 'account_id' in probe)
 chk('batchA same-price fleet filter', 'price_ok' in daily and 'cap_fleets' in daily and "'recent': recent" in cap and 'fleet_key' in cap)
 chk('batchA sources trackingport/vibeman/hayes', 'ep-trackingport.json' in cap and 'hayesfloptribe' in cap and 'ep-hayes.json' in daily and "source': 'hayesfloptribe'" in daily)
-chk('batchA zombie202 gate', 'zombie-202.json' in poll and 'bare502' in claim and 'acceptedPending' in claim and '>1800' in poll and 'faucet_busy' in poll)
+chk('batchA zombie202 gate', 'zombie-202.json' in poll and 'bare502' in claim and 'acceptedPending' in claim and '>300' in poll and '>1800' not in poll.split('zombie_update')[1].split('ATTEMPT=0')[0] and 'faucet_busy' in poll)
 chk('batchA no_think + max_tokens kept', '/no_think' in daily and '--max-tokens 1024' in daily)
 chk('batchA paymentInfo actual fee', 'paymentInfo' in fee and 'open-fee-estimate.json' in fee and 'actual*1.01' in daily)
 chk('batchA inclusion-fate zero-fee', 'inclusion-fate dead zero-fee' in daily and 'State already discarded' in daily and 'timeout waiting for inclusion' in daily)

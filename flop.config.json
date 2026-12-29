@@ -71,7 +71,7 @@
     "unlockPrompt": "/no_think only qwen3 models; max_tokens 1024 unchanged",
     "zombie202": {
       "neverOn": "faucet_busy not-forwarded leaves bare502 unchanged, never rotates",
-      "rotateOnlyIf": "accepted pending >1800s AND >=5 bare HTTP 502 AND no pending/paid since streak AND balance known not increased",
+      "rotateOnlyIf": "accepted pending >300s AND >=5 bare HTTP 502 AND no pending/paid since streak AND balance known not increased",
       "state": "state/zombie-202.json; claim_direct emits bare502/acceptedPending flags, poll_claim decides"
     }
   },
@@ -110,7 +110,7 @@
     "inclusionFateSplit": "era expired/ancient birth = dead zero-fee continue next; timeout waiting for inclusion (era256 may still land) + State already discarded (journal frozen, alert log) = no cooldown/no failed-burn but STOP_SPEND=1 stop round",
     "noThink": "/no_think only when model contains qwen3 (case-insensitive)",
     "spreadLeaders": "same-tier only: head_n>=2 shuffle head_n; head_n<2 extend only same (recent,reliable) band sr>=head0.sr-0.05 ready non-fallback; never max(head_n,8)",
-    "zombie202": "faucet_busy leaves bare502 unchanged; only acceptedPending/pending/paid clear; live check_balance refresh before rotation when age>1800+bare502>=5; claim_direct zombieFlags uses parsed.httpStatus ?? res.statusCode"
+    "zombie202": "faucet_busy leaves bare502 unchanged; only acceptedPending/pending/paid clear; live check_balance refresh before rotation when age>300+bare502>=5; claim_direct zombieFlags uses parsed.httpStatus ?? res.statusCode"
   },
   "hardReserveFlop": 1.5,
   "kiyoIndex": {
