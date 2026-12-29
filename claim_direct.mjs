@@ -98,31 +98,15 @@ const residential_POOL = { // port: [label, expectedExit]
   10000: ['host-residential-20', '0.0.0.0'],
   10000: ['host-residential-20', '0.0.0.0'],
 };
-// Datacenter low-frequency test line: argv[3]='aws' routes via system
-// proxy CONNECT -> ONE datacenter SOCKS5 -> faucet, same fail-closed
-// chain. poll_claim.sh throttles to <=1 attempt/300s. 'aws-probe'
-// checks egress, never claims. Credentials from a local 600 file
-// (path/label/exit are placeholders in this sanitized copy).
-const AWS_LABEL = 'datacenter-proxy-1';
-const AWS_EXIT = '0.0.0.0';
-if (['residential', 'residential-probe', 'aws', 'aws-probe'].includes(process.argv[3])) {
-  const isAws = process.argv[3].startsWith('aws');
-  const lineName = isAws ? 'aws' : 'residential';
-  const probe = process.argv[3].endsWith('-probe');
+if (process.argv[3] === 'residential' || process.argv[3] === 'residential-probe') {
+  const probe = process.argv[3] === 'residential-probe';
   let active = {};
   try { active = JSON.parse(fs.readFileSync(path.join(home, 'workspace/flop-testnet/state/residential-active.json'), 'utf8')); } catch {}
-  let socksPort = probe && !isAws ? Number(process.argv[4])
+  const socksPort = probe ? Number(process.argv[4])
     : Number(process.env.FLOP_residential_PORT || active.port || 10000);
-  let [poolLabel, poolExit] = residential_POOL[socksPort] || ['jp-03-legacy', '0.0.0.0'];
+  const [poolLabel, poolExit] = residential_POOL[socksPort] || ['jp-03-legacy', '0.0.0.0'];
   let socksHost, socksUser, socksPw;
-  if (isAws) {
-    const credLine = fs.readFileSync(path.join(home, 'workspace/datacenter/proxy-credentials.txt'), 'utf8')
-      .split('\n').find(l => l.trim().startsWith(AWS_LABEL + ' '));
-    if (!credLine) { console.log(JSON.stringify({ probe, ok: false, line: 'aws', label: AWS_LABEL, error: 'no credential for aws line' })); process.exit(0); }
-    [, , socksHost, socksPort, socksUser, socksPw] = credLine.trim().split(/\s+/);
-    socksPort = Number(socksPort);
-    poolLabel = AWS_LABEL; poolExit = AWS_EXIT;
-  } else if (socksPort === 10000) {
+  if (socksPort === 10000) {
     const credLine = fs.readFileSync(path.join(home, 'workspace/oracle-arm/proxy-credentials.txt'), 'utf8')
       .split('\n').find(l => l.startsWith('micro-1 '));
     [, , socksHost, , socksUser, socksPw] = credLine.split(/\s+/);
@@ -212,7 +196,7 @@ if (['residential', 'residential-probe', 'aws', 'aws-probe'].includes(process.ar
       console.log(JSON.stringify({ probe: true, ok: !!parsed.ip, port: socksPort, label: poolLabel, exit: parsed.ip || null, expectedExit: poolExit, httpStatus }));
       process.exit(0);
     }
-    const out = { httpStatus, nonce, address: pub.address, line: lineName, ...(isAws ? { awsLabel: poolLabel, awsExit: poolExit } : { residentialPort: socksPort, residentialLabel: poolLabel, residentialExit: poolExit }), ...parsed, ...zombieFlags(httpStatus, parsed) };
+    const out = { httpStatus, nonce, address: pub.address, line: 'residential', residentialPort: socksPort, residentialLabel: poolLabel, residentialExit: poolExit, ...parsed, ...zombieFlags(httpStatus, parsed) };
     delete out.signature; delete out.receipt;
     console.log(JSON.stringify(out, null, 2));
     const stateDir = path.join(home, 'workspace/flop-testnet/state');
@@ -220,7 +204,7 @@ if (['residential', 'residential-probe', 'aws', 'aws-probe'].includes(process.ar
     fs.writeFileSync(path.join(stateDir, 'last-claim.json'), JSON.stringify({ jst: new Date(Date.now() + 9*3600*1000).toISOString().slice(0,10), ...out }, null, 2));
   } catch (e) {
     if (probe) console.log(JSON.stringify({ probe: true, ok: false, port: socksPort, label: poolLabel, exit: null, expectedExit: poolExit, error: String(e && e.message || e) }));
-    else console.log(JSON.stringify({ httpStatus: null, nonce, address: pub.address, line: lineName, ...(isAws ? { awsLabel: poolLabel, awsExit: poolExit } : { residentialPort: socksPort, residentialLabel: poolLabel, residentialExit: poolExit }), error: String(e && e.message || e), note: lineName + ' line failed; other lines continue with same nonce' }));
+    else console.log(JSON.stringify({ httpStatus: null, nonce, address: pub.address, line: 'residential', residentialPort: socksPort, residentialLabel: poolLabel, residentialExit: poolExit, error: String(e && e.message || e), note: 'residential line failed; other lines continue with same nonce' }));
   }
   process.exit(0);
 }

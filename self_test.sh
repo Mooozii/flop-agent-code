@@ -152,9 +152,6 @@ def zombie_bare502_after(events):
 def zombie_rotate(accepted_age_s, bare502, balance, balance_at_accept, busy=False):
     if busy: return False
     return accepted_age_s > 300 and bare502 >= 5 and balance is not None and balance_at_accept is not None and balance <= balance_at_accept + 0.01
-def aws_due(now, last, cooldown_active=False):
-    if cooldown_active: return False
-    return now - last >= 300
 def price_ok_mirror(recent, escrow, fleet_rows=None):
     if not recent: return True
     def dropped(rows, n):
@@ -489,10 +486,6 @@ cases = [
     ('fix6 fallback stale recent excluded', fallback_gate(2.02,0.39,31,0.97,5), False),
     ('fix6 zombie busy leaves bare502', zombie_bare502_after(['bare502','faucet_busy','bare502','faucet_busy','bare502']), 3),
     ('fix6 zombie pending clears bare502', zombie_bare502_after(['bare502','bare502','pending','bare502']), 1),
-    ('aws line due at 300s', aws_due(1000, 700), True),
-    ('aws line not due at 299s', aws_due(1000, 701), False),
-    ('aws line cooldown blocks even when due', aws_due(10000, 0, cooldown_active=True), False),
-    ('aws line first run due', aws_due(10000, 0), True),
     ('fix6 shuffle head2 never expands to 8', shuffle_head(list(range(12)),2,42)[2:], list(range(2,12))),
     ('fix6 shuffle head1 same-band sr-0.05 only', shuffle_head(list(range(6)),1,42,bands=[(True,True)]*3+[(True,False)]*3,srs=[0.97,0.95,0.90,0.99,0.99,0.99])[2:], list(range(2,6))),
     ('fix6 fleet trycloudflare None', fleet_key_mirror('abc.trycloudflare.com'), None),
