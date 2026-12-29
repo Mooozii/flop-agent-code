@@ -99,7 +99,8 @@
     "agentGrantFlop": 5,
     "cap24hFlop": 100,
     "minRefillSpendFlop": 0.425,
-    "refillFlop": 10
+    "refillFlop": 10,
+    "awsTestLine": "optional ONE low-frequency datacenter test line in poll rotation: <=1 attempt/300s (state/aws-last-attempt stamped before attempt, transport failures count), same wallet/nonce, ip_cooldown/ip_daily_budget -> 3600s backoff, never rotate to a second datacenter line, transport failure log+skip fail-closed, never triggers residential pool switch"
   },
   "fix6": {
     "date": "2026-12-25",

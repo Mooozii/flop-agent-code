@@ -211,7 +211,25 @@ NONCE=$(cat "$BASE/state/pending-nonce.txt" 2>/dev/null | tr -d ' \n')
 # (refill) and share it with the heartbeat via the pending file. Never reuse
 # a paid nonce.
 if [ -z "$NONCE" ]; then NONCE=$(date +%s%3N); echo "$NONCE" > "$BASE/state/pending-nonce.txt"; log "no pending nonce; minted fresh nonce $NONCE for next claim"; fi
-log "poll loop started (pid $$): address $ADDR nonce $NONCE, every 10-15s, direct async POST IPv4/IPv6/residential rotate"
+# --- datacenter low-frequency test line (manual approval) ---
+# ONE datacenter SOCKS5 line joins rotation ONLY when due: at most 1
+# attempt per 300s (state/aws-last-attempt), normal-frequency traffic
+# so the IP reputation is not dirtied. Same wallet/nonce. Queue/
+# failover observation only, NOT per-IP budget dodging:
+# ip_cooldown/ip_daily_budget records a 3600s backoff and it stays
+# out; never rotates to a second datacenter line. Transport failure
+# = log + skip (fail-closed), never triggers residential pool switch.
+AWS_MIN_INTERVAL_S=300
+AWS_LAST_FILE="$STATE/aws-last-attempt"
+aws_due() {
+  local last now
+  if python3 "$BASE/local/ip_cooldown.py" check aws >/dev/null 2>&1; then return 1; fi
+  last=$(cat "$AWS_LAST_FILE" 2>/dev/null || echo 0)
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  now=$(date +%s)
+  [ $((now - last)) -ge "$AWS_MIN_INTERVAL_S" ]
+}
+log "poll loop started (pid $$): address $ADDR nonce $NONCE, every 10-15s, direct async POST IPv4/IPv6/residential rotate + aws low-freq test line (<=1/300s)"
 residential_ensure_active
 
 # 余额巡检：每 20 次尝试前查一次链上余额（首次也查）。
@@ -418,9 +436,10 @@ while true; do
     2) LINES="6 residential 4" ;;
     *) LINES="residential 4 6" ;;
   esac
+  if aws_due; then LINES="aws $LINES"; fi
   FAM=""
   for CAND in $LINES; do
-    case "$CAND" in 4) CDLINE=cli ;; 6) CDLINE=v6 ;; *) CDLINE=residential ;; esac
+    case "$CAND" in 4) CDLINE=cli ;; 6) CDLINE=v6 ;; aws) CDLINE=aws ;; *) CDLINE=residential ;; esac
     if python3 "$BASE/local/ip_cooldown.py" check "$CDLINE" >/dev/null 2>&1; then
       log "attempt $ATTEMPT: line $CAND ip_cooldown active, skipping to next line"
       continue
@@ -432,7 +451,11 @@ while true; do
     sleep 60
     continue
   fi
-  if [ "$FAM" = "residential" ]; then LABEL="residential"; TMO=25; else LABEL="IPv$FAM"; TMO=60; fi
+  if [ "$FAM" = "residential" ]; then LABEL="residential"; TMO=25;
+  elif [ "$FAM" = "aws" ]; then LABEL="aws"; TMO=30;
+    date +%s > "$AWS_LAST_FILE"
+    log "attempt $ATTEMPT: aws low-freq test line due (>=${AWS_MIN_INTERVAL_S}s since last); single attempt, next aws no sooner than +${AWS_MIN_INTERVAL_S}s"
+  else LABEL="IPv$FAM"; TMO=60; fi
   OUT=$(FLOP_CLAIM_QUICK=1 timeout "$TMO" node "$BASE/claim_direct.mjs" "$NONCE" "$FAM" 2>/tmp/flop_poll_err.txt)
   CODE=$?
   ERR=$(cat /tmp/flop_poll_err.txt 2>/dev/null | head -c 300)
@@ -492,12 +515,17 @@ raise SystemExit(0 if d.get('acceptedAt') and time.time()-int(d['acceptedAt'])>3
   RESP=$(echo "$OUT $ERR" | tr '\n' ' ' | sed -E 's/"(signature|password|mnemonic|privateKey|seed|receipt)" *: *"[^"]*"/"\1":"[redacted]"/g' | head -c 600)
   if echo "$OUT$ERR" | grep -q 'ip_cooldown'; then
     RA_SEC=$(echo "$OUT$ERR" | python3 -c "import re,sys; m=re.search(r'\"retryAfterSeconds\":\s*(\d+)', sys.stdin.read()); print(m.group(1) if m else 3600)" 2>/dev/null)
-    case "$FAM" in 6) CDLINE=v6 ;; residential) CDLINE=residential ;; *) CDLINE=cli ;; esac; python3 "$BASE/local/ip_cooldown.py" record "$CDLINE" "${RA_SEC:-3600}" >> "$LOG" 2>&1
+    case "$FAM" in 6) CDLINE=v6 ;; residential) CDLINE=residential ;; aws) CDLINE=aws ;; *) CDLINE=cli ;; esac
+    if [ "$FAM" = "aws" ]; then RA_SEC=3600; fi
+    python3 "$BASE/local/ip_cooldown.py" record "$CDLINE" "${RA_SEC:-3600}" >> "$LOG" 2>&1
   fi
   # ip_daily_budget: only the fixed-IP residential line records a cooldown;
   # IPv4/IPv6 egress rotates, so keep knocking those as before.
   if [ "$FAM" = "residential" ] && echo "$OUT$ERR" | grep -q 'ip_daily_budget'; then
     python3 "$BASE/local/ip_cooldown.py" record residential 3600 >> "$LOG" 2>&1
+  fi
+  if [ "$FAM" = "aws" ] && echo "$OUT$ERR" | grep -q 'ip_daily_budget'; then
+    python3 "$BASE/local/ip_cooldown.py" record aws 3600 >> "$LOG" 2>&1
   fi
   if echo "$OUT$ERR" | grep -qE 'ip_daily_budget|ip_cooldown'; then SLEEP_S=20; else SLEEP_S=$((10 + RANDOM % 6)); fi
   NEXT_AT=$(TZ=Asia/Tokyo date -d "+$SLEEP_S seconds" '+%T JST')

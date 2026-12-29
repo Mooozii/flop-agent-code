@@ -101,6 +101,7 @@ chk('batchA via offer only kept', 'VIA_MODE=offer' in daily and 'VIA_MODE=auto' 
 chk('fix6 inclusion split stop round', 'inclusion-fate UNRESOLVED' in daily and 'ALERT miner $A_MINER State already discarded' in daily and 'STOP_SPEND=1' in daily.split('inclusion-fate UNRESOLVED')[1][:1600])
 chk('fix6 fallback reliability gate', 'def ultra_reliable' in daily and 'capPos5' in daily and '_remaining < 1.50' in daily and 'fallback_gate_ok(starter' in daily)
 chk('fix6 zombie busy unchanged + live balance', "pass  # FIX6: not forwarded" in poll and 'zombie-202 pre-rotation: refreshing balance live' in poll and 'parsed.httpStatus' in claim and 'zombieFlags(finalStatus' in claim)
+chk('aws low-freq test line throttle', 'AWS_MIN_INTERVAL_S=300' in poll and 'aws-last-attempt' in poll and 'aws_due' in poll and "'aws', 'aws-probe'" in claim and 'record aws 3600' in poll and '300s' in cfg['faucet']['awsTestLine'])
 chk('fix6 spread same-tier only', 'max(_head_n, 8)' not in probe and '_shuffle_n = _head_n' in probe and '_s0 - 0.05' in probe)
 chk('fix6 fleet shared tunnel None', all(x in daily and x in cap for x in ('trycloudflare.com','duckdns.org','runpod.net','ngrok-free.app','serveo.net','loca.lt','lhr.life')) and "_SHARED_TUNNEL" in daily and "_SHARED_TUNNEL" in cap)
 chk('fix6 fleet numbered prefix', "re.sub(r'\\d+', '#', parts[0])" in cap and "_re_fleet.sub(r'\\d+', '#', parts[0])" in daily)
