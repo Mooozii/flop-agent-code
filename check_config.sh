@@ -160,7 +160,6 @@ chk('batchB beforeSpend real capacity', 'readMinerCapacity' in mt and 'before_sp
 chk('batchB journal lock release preopen', 'journal.release()' in mt and 'JOURNAL_LOCKED' in mt)
 chk('batchB catalog admission gate', 'catalogAdmitted' in pool and 'not admitted in live catalog' in pool and 'price_sources' in pool and 'directModelFromCatalog(entry, miner, Date.now())' in mt)
 chk('batchB tippedApi bound fn keeps rpc props', 'Object.keys(v)' in mt and 'rpc.chain.getFinalizedHead' in mt)
-chk('batchB signAsync tip only', 'signAsync' in mt and 'Inject tip ONLY' in mt and 'SPEND_ERA_PERIOD=64n' in mt)
 chk('batchB settle gate phases + flopscan endpoint', 'buildSettlementArgs' in mt and 'phase === "finalize"' in mt and 'compute-channels?agent=' in mt and '/api/channels/' not in mt)
 chk('batchB zero receipt + maxDuration exclusion', 'zero_receipt_handoff' in mt and 'timeoutExcluded(maxDuration, zeroReceiptIds.has(channelId))' in timeout and 'maxDuration > 3600' not in timeout)
 chk('batchB prefill', 'multiturn_corpora.json' in mt and 'max_tokens: maxTokens' in mt and '/no_think' in mt and 'allowanceWait' in mt and 'minerFetch' in mt and 'outcome_without_history' in mt)
@@ -187,6 +186,9 @@ chk('mt journal capture zero receipt handoff', 'journal.putChannel = async' in m
 chk('mt frozen break + watch reconcile raw fallback', 'isFrozenOrUnconfirmed(e)' in mt and 'session_frozen_break' in mt and 'reconcileSpendJournal' in mt and 'createJournalChainReader(api)' in mt and 'expiredUnresolvedSpends' in mt and 'rawTxOutcome' in mt and 'State already discarded' in mt)
 chk('mt allowance guard + budget break', 'allowanceGuard(api, rec, totalGn, worst(envelope))' in mt and 'allowance_guard_break' in mt and 'isBudgetOrAllowance(e) && rec.turnsDone >= 1' in mt and 'endBlock - 100' in helpers)
 chk('mt timeout maxDuration>=1800 zeroReceipt exemption', 'Number(maxDuration) >= 1800 && !zeroReceipt' in helpers and 'timeoutExcluded(1800, false)' in htest and 'zeroReceipt exemption' in htest)
+chk('batchB signAsync short era tip kept', 'signAsync' in mt and 'shorterEraDecision' in mt and 'MT_TX_ERA_BLOCKS' in mt and 'signedEraOf.set(t.hash.toHex(), shortened)' in mt and 'SPEND_ERA_PERIOD stays 64n' in mt and 'shorterEra 64->32 same birth' in htest)
+chk('mt patient submitter era sync + dead zero spend', 'makePatientSubmitter' in helpers and 'patientSubmitter(new cc.FlopChainSubmitter' in mt and 'finalizedTransactionOutcome' in mt and 'OPEN_TX_DEAD' in mt and 'open_tx_dead_zero_spend' in mt and 'patient eraPeriod synced 32n' in htest and 'patient late finalized recovers' in htest and 'patient dead zero-spend marker' in htest)
+chk('mt close 503 passthrough + raw block scan', 'pathname === "/session/close" && res.status === 503' in helpers and 'session/close 503 passthrough' in htest and 'getBlock.raw' in mt and 'blake2AsHex(tx.toU8a())' in mt)
 chk('mt helpers tests wired in self_test', 'multiturn_helpers_test.mjs' in selftest and 'multiturn_minerfetch_http_test.mjs' in selftest)
 
 bad = [n for n, ok in checks if not ok]

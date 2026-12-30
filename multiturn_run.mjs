@@ -17,7 +17,12 @@
 // OfferNonceUsed. minerFetch: unsigned 401 (handshake) passes through
 // untouched; signed 401/503/429 re-sign via signSessionRequest with a
 // fresh challenge, route-capped retry windows (open/close 45s,
-// ack/checkpoint 120s, other 20s), abort-aware. journal.putChannel
+// ack/checkpoint 120s, other 20s; /session/close 503 passes to SDK
+// retire()), abort-aware. Open tx era shortened 64->32 at signing
+// (MT_TX_ERA_BLOCKS=16|32|64, 0 disables; tip unchanged, SDK
+// SPEND_ERA_PERIOD stays 64n) + patient submitter tracks unconfirmed
+// sends at finality through the era: late success continues, proven
+// dead is zero-spend and never tracked as opened. journal.putChannel
 // capture lands channelId/endBlock in channels.json at opening/open;
 // channelId with turns<2 on error => zero_receipt_handoff, exit, no
 // retry, never failed_preopen. SpendingFrozen/Unconfirmed breaks the
@@ -34,7 +39,8 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync, openSync, readdirSync, unlinkSync, renameSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { Keyring } from "./local/node_modules/@polkadot/keyring/index.js";
-import { cryptoWaitReady } from "./local/node_modules/@polkadot/util-crypto/index.js";
+import { cryptoWaitReady, blake2AsHex } from "./local/node_modules/@polkadot/util-crypto/index.js";
+import { FinalizedTransactionError } from "./local/node_modules/@flop-labs/sdk/dist/watch-transaction.js";
 import * as sdk from "./local/node_modules/@flop-labs/sdk/dist/index.js";
 import { withTxLock } from "./local/tx_lock.mjs";
 import { connectSdkClient } from "./local/rpc_failover.mjs";
@@ -43,6 +49,7 @@ import {
   makeMinerFetch, hexToU8a, normalizeEnclaveKeyHex, createOpenGuard,
   captureChannelRecord, isFrozenOrUnconfirmed, isBudgetOrAllowance,
   allowanceGuardDecision, expiredUnresolvedSpends, rawTxOutcomeDecision,
+  parseMtTxEraBlocks, shorterEraDecision, makePatientSubmitter,
 } from "./local/multiturn_helpers.mjs";
 
 const cc = sdk.computeChannel;
@@ -144,19 +151,52 @@ function tipPlanckFor(multX) {
   return multX >= 70 ? 100000000000000000n : 30000000000000000n;
 }
 function setTipEnv(multX) { process.env.FLOP_TIP_PLANCK = tipPlanckFor(multX).toString(); process.env.FLOP_ERA_BLOCKS = "32"; }
+const signedEraOf = new Map(); // txHash -> era period actually signed
 function tippedApi(api, multX) {
   const tip = tipPlanckFor(multX);
+  const targetEra = parseMtTxEraBlocks(process.env.MT_TX_ERA_BLOCKS);
   const wrapExtrinsic = (ext) => new Proxy(ext, {
     get(t, prop, recv) {
       const v = Reflect.get(t, prop, t);
       if (prop === "signAsync" && typeof v === "function") {
-        return (...args) => {
+        return async (...args) => {
           // signAsync(pair[, opts]) | signAsync(addr, {signer, nonce, era, blockHash})
-          // Inject tip ONLY; preserve era/nonce/blockHash/signer exactly.
+          // Inject tip; shorten a mortal era in place when safe
+          // (same birth, target divides period, head lag < target/4).
+          // SDK SPEND_ERA_PERIOD stays 64n so the LOCAL_DELEGATE
+          // tip===0 validation never sees our tipped spend; only the
+          // signed extrinsic era changes, tip/nonce/blockHash kept.
           const optsIdx = args.findIndex((a) => a && typeof a === "object" && !a.address && !a.publicKey);
           if (optsIdx >= 0) { if (args[optsIdx].tip === undefined) args[optsIdx] = { ...args[optsIdx], tip }; }
           else args.push({ tip });
-          return v.apply(t, args);
+          const opts = args[optsIdx >= 0 ? optsIdx : args.length - 1];
+          let shortened = null;
+          try {
+            const era = opts?.era;
+            if (targetEra > 0 && era?.isMortalEra && opts.blockHash) {
+              const mortal = era.asMortalEra;
+              const period = Number(mortal.period.toString()), phase = Number(mortal.phase.toString());
+              if (period > targetEra && period % targetEra === 0) {
+                const [birthHeader, headHeader] = await Promise.all([
+                  api.rpc.chain.getHeader(opts.blockHash), api.rpc.chain.getHeader(),
+                ]);
+                const birth = birthHeader.number.toNumber(), head = headHeader.number.toNumber();
+                shortened = shorterEraDecision({ period, phase, targetEra, birth, head });
+                if (shortened) {
+                  opts.era = api.registry.createType("ExtrinsicEra", { current: birth, period: shortened });
+                  log({ event: "era_shortened", period, targetEra: shortened, birth, head });
+                } else {
+                  log({ event: "era_shorten_skipped", period, targetEra, birth, head });
+                }
+              }
+            }
+          } catch (e) {
+            shortened = null;
+            log({ event: "era_shorten_error", error: String(e.message || e).slice(0, 200) });
+          }
+          const out = await v.apply(t, args);
+          if (shortened) signedEraOf.set(t.hash.toHex(), shortened);
+          return out;
         };
       }
       if (prop === "signAndSend" && typeof v === "function") {
@@ -197,6 +237,43 @@ function tippedApi(api, multX) {
   });
 }
 
+// Patient submitter: track an unconfirmed open at finality through
+// its era (SDK finalizedView/finalizedTransactionOutcome, polled per
+// finalized block) instead of abandoning it ambiguous. Definite
+// outcomes throw FinalizedTransactionError so the spend journal
+// resolves failed (unfreezes); dead additionally carries
+// code OPEN_TX_DEAD + zeroSpend for the session catch.
+function patientSubmitter(inner, api) {
+  return makePatientSubmitter(inner, {
+    signedEraOf, log,
+    trackOutcome: async (prepared) => {
+      const death = BigInt(prepared.eraBirth) + BigInt(prepared.eraPeriod);
+      for (let i = 0; i < 240; i++) {
+        const view = await cc.finalizedView(api);
+        const outcome = await cc.finalizedTransactionOutcome(api, view, {
+          txHash: prepared.txHash, eraBirth: prepared.eraBirth,
+          eraPeriod: prepared.eraPeriod, signer: prepared.signer,
+          accountNonce: prepared.accountNonce,
+        }, (events) => events.some((e) => e.section === "system" && e.method === "ExtrinsicSuccess"));
+        if (outcome.phase === "finalized") {
+          const block = (await api.rpc.chain.getBlock(outcome.blockHash)).block;
+          const index = block.extrinsics.findIndex((x) => x.hash.toHex() === prepared.txHash);
+          const events = index >= 0 ? await cc.finalizedExtrinsicEvents(api, outcome.blockHash, index) : [];
+          return { ...outcome, events };
+        }
+        if (outcome.phase !== "pending") return outcome;
+        if (view.block > death + 64n) return { phase: "conflict" };
+        await new Promise((r) => setTimeout(r, 5000));
+      }
+      return { phase: "conflict" };
+    },
+    makeFailedError: (prepared, outcome) => new FinalizedTransactionError(
+      `open transaction finalized failed in ${outcome.blockHash}`, prepared.txHash, outcome.blockHash, prepared.signer, null),
+    makeDeadError: (prepared) => Object.assign(new FinalizedTransactionError(
+      "open transaction dead: era expired unincluded (zero spend, channel never opened)",
+      prepared.txHash, null, prepared.signer, null), { code: "OPEN_TX_DEAD", zeroSpend: true }),
+  });
+}
 async function connect() {
   await cryptoWaitReady();
   const pw = readFileSync(`${BASE}/identity/password.txt`, "utf8").trim();
@@ -551,7 +628,7 @@ async function session(id) {
           return origCommitTurn(record, requestId, result);
         };
         const tapi = tippedApi(api, f.multX);
-        const submitter = new cc.FlopChainSubmitter(tapi, client.signer, true);
+        const submitter = patientSubmitter(new cc.FlopChainSubmitter(tapi, client.signer, true), api);
         const worst = (envelope) => cc.worstCaseTurnGn(model.price, model.contextLength, envelope);
         const escrowPlan = await escrowWindowPlan(api, miner, candidates[attempt - 1].cap);
         log({ event: "escrow_plan", id, attempt, enclaveKey, ...escrowPlan });
@@ -690,6 +767,18 @@ async function session(id) {
           rec.status = "awaiting_settle"; rec.turnsEndedAt = rec.turnsEndedAt || new Date().toISOString(); rec.closeAttemptedAt = new Date().toISOString(); save();
           alert(`multiturn ${id} channel ${rec.channelId} error after turn ${rec.turnsDone} (${msg.slice(0, 200)}); cooperative close attempted, settle-watch owns it`);
           return;
+        }
+        if (e.code === "OPEN_TX_DEAD" && rec.turnsDone < 2) {
+          // Patient-proven dead open: era expired unincluded, zero
+          // spend, channel never existed on chain. Do NOT write
+          // open-channels.txt, do not zero-receipt handoff; clear
+          // the captured id, release journal + open slot, and let
+          // the next candidate try (attempt>1 gates recheck first).
+          log({ event: "open_tx_dead_zero_spend", id, attempt, miner, channelId: rec.channelId });
+          rec.channelId = null; rec.endBlock = null; save();
+          openGuard.markDeadOpen();
+          if (journal) await journal.release().catch(() => {});
+          continue;
         }
         if (rec.channelId && rec.turnsDone < 2) {
           // Channel exists, <2 turns: zero-receipt handoff to the
@@ -903,13 +992,18 @@ async function rawTxOutcome(api, journal, entry) {
   for (let start = birth; start <= birth + period && !found; start += 8) {
     const heights = [];
     for (let h = start; h <= Math.min(start + 7, birth + period); h++) heights.push(h);
+    // Raw block bytes + local decode: getBlock(hash) decodes against
+    // node state and still throws State already discarded on pruned
+    // nodes; getBlock.raw never touches state. Tx hash is
+    // blake2AsHex of the extrinsic bytes.
     const blocks = await Promise.all(heights.map(async (h) => {
       const hash = await api.rpc.chain.getBlockHash(h);
-      return (await api.rpc.chain.getBlock(hash)).block;
+      const raw = await api.rpc.chain.getBlock.raw(hash);
+      return api.registry.createType("SignedBlock", raw).block;
     }));
     for (const block of blocks) {
       for (const tx of block.extrinsics) {
-        if (tx.hash.toHex() === entry.txHash) { found = true; break; }
+        if (blake2AsHex(tx.toU8a()) === entry.txHash) { found = true; break; }
       }
       if (found) break;
     }

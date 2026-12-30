@@ -98,6 +98,10 @@ export function makeMinerFetch(endpoint, captured, deps = {}) {
       // Unsigned (handshake/info-proof/offer): every status passes
       // through untouched, 401 included.
       if (!isSignedRequest(current)) return res;
+      // /session/close 503 passes straight to the SDK: retire()
+      // already retries every 5s for up to 10min; intercepting here
+      // for 45s only delays the cooperative close.
+      if (pathname === "/session/close" && res.status === 503) return res;
       if (![401, 503, 429].includes(res.status)) return res;
       if (current.signal?.aborted) return res;
       if (Date.now() + delay > deadline) return res;
@@ -170,6 +174,10 @@ export function createOpenGuard() {
       }
     },
     markOpen() { opens += 1; },
+    // A patient-submitter-proven dead open (era expired unincluded,
+    // zero spend) never opened a channel: release the slot so the
+    // next candidate may try. Only for proven-dead, never ambiguous.
+    markDeadOpen() { if (opens > 0) opens -= 1; },
   };
 }
 
@@ -246,4 +254,80 @@ export function rawTxOutcomeDecision({ found, channelExists, kind }) {
   if (!found) return "dead";
   if (kind !== "open") return "unknown";
   return channelExists ? "succeeded" : "failed";
+}
+
+// ---- short-era signing + patient submitter ----
+// LongSession opens sign with SPEND_ERA_PERIOD=64 mortal era; at
+// 100x congestion EDF ordering puts a 64-block era at the queue tail
+// and it expires unincluded (tip already saturates priority, raising
+// it buys nothing). Shortening the signed era to 32 (same birth,
+// period divides 64) moves the deadline earlier in EDF. The SDK
+// constant stays 64n: LOCAL_DELEGATE_ERA_PERIOD=32n has a tip===0
+// validation that must never trigger for our tipped spend; only the
+// extrinsic era actually signed is shortened, tip unchanged.
+export function parseMtTxEraBlocks(v) {
+  if (v === undefined || v === null || v === "") return 32;
+  const n = Number(v);
+  if (n === 0) return 0; // disabled
+  return [16, 32, 64].includes(n) ? n : 32;
+}
+// Decide whether a mortal era may be shortened in place: target
+// divides period, same birth keeps phase alignment
+// (birth % period === phase), and best head has used less than a
+// quarter of the shortened window so the tx still has room to land.
+export function shorterEraDecision({ period, phase, targetEra, birth, head }) {
+  const p = Number(period), t = Number(targetEra), b = Number(birth), h = Number(head);
+  if (![p, t, b, h].every(Number.isFinite) || t <= 0 || p <= t || p % t !== 0) return null;
+  if (b % p !== Number(phase)) return null;
+  const lag = h - b;
+  if (lag < 0 || lag >= t / 4) return null;
+  return t;
+}
+// Wrap a ChainSubmitter so an unconfirmed send is tracked at
+// finality through its (possibly shortened) era instead of being
+// abandoned as ambiguous: late-finalized success returns the real
+// {txHash, events, blockHash} so LongSession continues seamlessly;
+// finalized dispatch failure throws the definite-failure error;
+// proven dead (era passed / nonce advanced without inclusion)
+// throws the dead error (zero spend, caller must not track the
+// channel as opened). SubmissionError is never tracked: the tx may
+// never have been broadcast. deps.trackOutcome(prepared) resolves
+// {phase: finalized|failed|dead|conflict, blockHash?, events?} and
+// owns polling; deps.makeDeadError/makeFailedError build errors the
+// journal treats as definite outcomes.
+export function makePatientSubmitter(inner, deps = {}) {
+  const signedEraOf = deps.signedEraOf ?? new Map();
+  const log = deps.log ?? (() => {});
+  return {
+    get payer() { return inner.payer; },
+    get waitsForFinality() { return inner.waitsForFinality; },
+    submit: (...a) => inner.submit(...a),
+    submitTransaction: (...a) => inner.submitTransaction(...a),
+    async prepare(...args) {
+      const prepared = await inner.prepare(...args);
+      const era = signedEraOf.get(prepared.txHash);
+      if (era && BigInt(era) !== BigInt(prepared.eraPeriod)) {
+        // Journal + --watch must unfreeze on the era actually signed.
+        prepared.eraPeriod = BigInt(era);
+        log({ event: "patient_era_sync", txHash: prepared.txHash, eraPeriod: era });
+      }
+      const origSend = prepared.send.bind(prepared);
+      prepared.send = async () => {
+        try { return await origSend(); }
+        catch (e) {
+          if (e?.code !== "TRANSACTION_UNCONFIRMED" || e?.status === "SubmissionError") throw e;
+          log({ event: "patient_track_start", txHash: prepared.txHash, status: e.status, eraBirth: String(prepared.eraBirth), eraPeriod: String(prepared.eraPeriod) });
+          const outcome = await deps.trackOutcome(prepared);
+          log({ event: "patient_track_outcome", txHash: prepared.txHash, phase: outcome.phase, blockHash: outcome.blockHash ?? null });
+          if (outcome.phase === "finalized") {
+            return { txHash: prepared.txHash, events: outcome.events ?? [], blockHash: outcome.blockHash };
+          }
+          if (outcome.phase === "failed") throw deps.makeFailedError(prepared, outcome);
+          if (outcome.phase === "dead") throw deps.makeDeadError(prepared, outcome);
+          throw e; // conflict/unknown: stay ambiguous, watch reconciles
+        }
+      };
+      return prepared;
+    },
+  };
 }

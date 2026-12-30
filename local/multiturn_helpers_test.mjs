@@ -6,7 +6,8 @@ import {
   normalizeEnclaveKeyHex, hexToU8a, createOpenGuard,
   captureChannelRecord, isFrozenOrUnconfirmed, isBudgetOrAllowance,
   allowanceGuardDecision, timeoutExcluded, expiredUnresolvedSpends,
-  rawTxOutcomeDecision,
+  rawTxOutcomeDecision, parseMtTxEraBlocks, shorterEraDecision,
+  makePatientSubmitter,
 } from "./multiturn_helpers.mjs";
 
 let n = 0;
@@ -157,5 +158,98 @@ ok("zeroReceipt exemption at 1800+", !timeoutExcluded(2457, true));
     && rawTxOutcomeDecision({ found: true, channelExists: true, kind: "open" }) === "succeeded"
     && rawTxOutcomeDecision({ found: true, channelExists: false, kind: "open" }) === "failed"
     && rawTxOutcomeDecision({ found: true, channelExists: true, kind: "topUp" }) === "unknown");
+}
+// short-era decision: 64->32 same birth, lag guard, phase guard
+{
+  ok("era env parse default/16/32/64/0/invalid",
+    parseMtTxEraBlocks(undefined) === 32 && parseMtTxEraBlocks("16") === 16
+    && parseMtTxEraBlocks("64") === 64 && parseMtTxEraBlocks("0") === 0
+    && parseMtTxEraBlocks("99") === 32);
+  const birth = 2179322; // birth % 64 = phase
+  ok("shorterEra 64->32 same birth lag ok",
+    shorterEraDecision({ period: 64, phase: birth % 64, targetEra: 32, birth, head: birth + 3 }) === 32);
+  ok("shorterEra lag >= target/4 falls back",
+    shorterEraDecision({ period: 64, phase: birth % 64, targetEra: 32, birth, head: birth + 8 }) === null);
+  ok("shorterEra phase mismatch falls back",
+    shorterEraDecision({ period: 64, phase: (birth + 1) % 64, targetEra: 32, birth, head: birth }) === null);
+  ok("shorterEra disabled / non-dividing / not shorter",
+    shorterEraDecision({ period: 64, phase: birth % 64, targetEra: 0, birth, head: birth }) === null
+    && shorterEraDecision({ period: 64, phase: birth % 64, targetEra: 48, birth, head: birth }) === null
+    && shorterEraDecision({ period: 32, phase: birth % 32, targetEra: 32, birth, head: birth }) === null);
+  ok("shorterEra 64->16 lag<4", shorterEraDecision({ period: 64, phase: birth % 64, targetEra: 16, birth, head: birth + 3 }) === 16);
+}
+// patient submitter: era sync, late finalized, dead, failed, passthrough
+{
+  const unconfirmed = (status) => Object.assign(new Error("unconfirmed"), { code: "TRANSACTION_UNCONFIRMED", status });
+  const mkInner = (sendImpl) => ({
+    payer: "addr", waitsForFinality: true,
+    prepare: async () => ({
+      txHash: "0xabc", signer: "addr", accountNonce: 7n, eraBirth: 100n, eraPeriod: 64n,
+      send: sendImpl,
+    }),
+  });
+  const deps = (outcome) => ({
+    signedEraOf: new Map([["0xabc", 32]]),
+    trackOutcome: async (prepared) => { assert.strictEqual(prepared.eraPeriod, 32n); return outcome; },
+    makeDeadError: () => Object.assign(new Error("dead"), { code: "OPEN_TX_DEAD", zeroSpend: true }),
+    makeFailedError: () => Object.assign(new Error("failed"), { code: "TRANSACTION_FINALIZED_FAILED" }),
+  });
+  // eraPeriod synced to 32n + late finalized returns events/blockHash
+  {
+    const sub = makePatientSubmitter(mkInner(async () => { throw unconfirmed("Invalid"); }),
+      deps({ phase: "finalized", blockHash: "0xblock", events: [{ section: "computeChannel", method: "ChannelOpened", data: {} }] }));
+    const prepared = await sub.prepare("computeChannel", "openChannel", []);
+    ok("patient eraPeriod synced 32n", prepared.eraPeriod === 32n);
+    const out = await prepared.send();
+    ok("patient late finalized recovers", out.txHash === "0xabc" && out.blockHash === "0xblock" && out.events[0].method === "ChannelOpened");
+  }
+  // dead: zero-spend marker, caller must not track as opened
+  {
+    const sub = makePatientSubmitter(mkInner(async () => { throw unconfirmed("Dropped"); }), deps({ phase: "dead" }));
+    const prepared = await sub.prepare("computeChannel", "openChannel", []);
+    let err = null; try { await prepared.send(); } catch (e) { err = e; }
+    ok("patient dead zero-spend marker", err?.code === "OPEN_TX_DEAD" && err.zeroSpend === true);
+  }
+  // finalized failed: definite error
+  {
+    const sub = makePatientSubmitter(mkInner(async () => { throw unconfirmed("Invalid"); }),
+      deps({ phase: "failed", blockHash: "0xblock" }));
+    const prepared = await sub.prepare("computeChannel", "openChannel", []);
+    let err = null; try { await prepared.send(); } catch (e) { err = e; }
+    ok("patient finalized failed definite", err?.code === "TRANSACTION_FINALIZED_FAILED");
+  }
+  // SubmissionError never tracked; conflict rethrows original ambiguous
+  {
+    let tracked = 0;
+    const d = deps({ phase: "dead" }); const origTrack = d.trackOutcome;
+    d.trackOutcome = async (p) => { tracked++; return origTrack(p); };
+    const sub = makePatientSubmitter(mkInner(async () => { throw unconfirmed("SubmissionError"); }), d);
+    const prepared = await sub.prepare("computeChannel", "openChannel", []);
+    let err = null; try { await prepared.send(); } catch (e) { err = e; }
+    ok("patient SubmissionError passthrough untracked", err?.status === "SubmissionError" && tracked === 0);
+    const sub2 = makePatientSubmitter(mkInner(async () => { throw unconfirmed("Invalid"); }), deps({ phase: "conflict" }));
+    const p2 = await sub2.prepare("computeChannel", "openChannel", []);
+    err = null; try { await p2.send(); } catch (e) { err = e; }
+    ok("patient conflict stays ambiguous", err?.code === "TRANSACTION_UNCONFIRMED");
+  }
+  // openGuard dead release
+  {
+    const g = createOpenGuard(); g.assertSpend("open"); g.markOpen();
+    let blocked = false; try { g.assertSpend("open"); } catch { blocked = true; }
+    g.markDeadOpen();
+    let allowed = true; try { g.assertSpend("open"); } catch { allowed = false; }
+    ok("openGuard markDeadOpen releases slot", blocked && allowed && g.opens === 0);
+  }
+}
+// /session/close 503 passthrough to SDK retire(), no outer retry
+{
+  let calls = 0;
+  const f = makeMinerFetch("https://m.example", { key: {}, channelId: new Uint8Array(32) }, {
+    initialDelayMs: 1,
+    fetchImpl: async () => { calls++; return res(503, { "x-flop-session-challenge": CH2 }); },
+    signSessionRequest: () => { throw new Error("must not resign close 503"); },
+  });
+  const r = await f("https://m.example/session/close", { method: "POST", body: "{}", headers: { "x-flop-challenge": CH } });
+  ok("session/close 503 passthrough", r.status === 503 && calls === 1);
 }
 console.log(`multiturn_helpers_test: ${n} PASS`);
