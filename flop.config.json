@@ -138,7 +138,7 @@
   },
   "multiTurn": {
     "escrowFlop": 1.0,
-    "escrowWindow": "dynamic per miner: windowBlocks<=ESCROW/(reservedRate*unconsentedReservationTariff) so bare-open floor rate*window*tariff<=1.0 FLOP (1e18 planck); desired 3600s min 1800s, rate too high skipped pre-open zero burn; minOfferWindowSeconds 1200; pool prefilter maxEscrowRate=ESCROW/(minWindowBlocks*tariff) skips cap above bound pre-open (nearMiss), no repeated session failures",
+    "escrowWindow": "dynamic per miner: windowBlocks<=ESCROW/(reservedRate*unconsentedReservationTariff) so bare-open floor rate*window*tariff<=1.0 FLOP (1e18 planck); desired 6000s min 1800s; settleableGn=allowRate*(windowBlocks-100) >=10M pre-open gate (allowRate=min(rate,currentCap)), rate too high skipped pre-open zero burn; minOfferWindowSeconds 1200; pool prefilter maxEscrowRate=ESCROW/(minWindowBlocks*tariff) skips cap above bound pre-open (nearMiss), no repeated session failures",
     "feeGateX": 100,
     "maxFeeMultiplierRaw": "100n*10n**18n",
     "maxTokens": 256,
@@ -171,9 +171,9 @@
       "subsetRateMin": 0.85
     },
     "prefill": {
-      "contextMarginTokens": 1500,
+      "contextMarginTokens": 2500,
       "corpora": 24,
-      "corpusChars": "~48k assembled (~12k tokens) rotating real long texts",
+      "corpusChars": ">=112k assembled cap 120k (~28-31k tokens) rotating real long texts; estTokens chars/3.5, sliding cap maxModelLen-2500, shrink corpusBody + rebuild messages (tail task + /no_think intact); MinerTurnRejectedError 0.70x same-turn retry x3",
       "slowTurnSecs": 150
     },
     "rampSettledPaidRequired": 2,
@@ -181,9 +181,9 @@
     "settleFeeGateFlop": 1.5,
     "settleMode": "cooperative only; forceSettle phase gate force+finalize>1.5, finalize phase gate finalize alone>1.5, never auto-submit",
     "topUp": "forbidden (max=min=budget=1.0, beforeSpend refuses topUp)",
-    "turns": 13,
+    "turns": 15,
     "warmupMaxTokens": 64,
-    "windowSeconds": 3600,
+    "windowSeconds": 6000,
     "checkEarlyExit": "non-dry --check: fee>100 / balance<15 / !reserveOk / active>=slotLimit checked BEFORE buildPool -> check_skip, zero miner probing; dry-run keeps full diagnostics",
     "launchLock": "state/multiturn/check.lock exclusive (wx) held by non-dry --check for whole decide+launch; second --check (heartbeat vs hook) launches nothing; stale holder pid dead stolen once; slots rechecked immediately before spawn; --session aborts pre-open if earlier-started session fills parallel slot; stale running (dead pid, no channel, >120s) cleaned to failed_preopen; channels.json atomic tmp+rename",
     "bareOpen": "no indexerUrl; wrapped createLongSessionRuntime offers/requestOffer disabled; enclaveKey pinned from info-proof (32-byte hex validated in pool probeInfo, re-probed per attempt and at beforeSpend, missing/rotated skipped pre-open zero spend); bare openChannel only, no shared-mailbox offer / OfferNonceUsed",
@@ -279,7 +279,7 @@
     "capacityClassification": "capacity-full: 1h miner cooldown, not consecutive-failure count; counts in burn breaker + 24h failed-burn cap",
     "eraBlocks": 32,
     "eraScope": "session submit era 32 via FLOP_ERA_BLOCKS + transaction-signer patch (tip+era); SPEND_ERA_PERIOD stock 64n (never 32n delegate collision, 256n EDF queue); refund era 64 (EDF queue; tip escalation + next-heartbeat retry on expiry)",
-    "phase2Notes": "Batch B landed 2026-12-28 code+dry-run only (enabled absent): 100x gate, escrow1.0 no topUp, settle fee gate 1.5, dynamic pool, 12-turn prefill, 0-receipt handoff, maxDuration>=1800 timeout exclusion",
+    "phase2Notes": "Batch B landed 2026-12-28 code+dry-run only (enabled absent): 100x gate, escrow1.0 no topUp, settle fee gate 1.5, dynamic pool, 15-turn prefill v2, 0-receipt handoff, maxDuration>=1800 timeout exclusion",
     "probeOrder": "cached cap screen + pre-sort, then top40 concurrent probe; gateway-empty bypass skips supply only, never cap/cooldown; probe re-sort reliability",
     "promptTopics": "8-topic research pool rotated per attempt",
     "refundFeeIncludesTip": true,

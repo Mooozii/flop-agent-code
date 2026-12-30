@@ -25,7 +25,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
-import { normalizeEnclaveKeyHex } from "./multiturn_helpers.mjs";
+import { normalizeEnclaveKeyHex, parsePoolRows, poolRowsFrom } from "./multiturn_helpers.mjs";
 import { fileURLToPath } from "node:url";
 
 const BASE = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -90,6 +90,9 @@ const EP_SOURCES = [
   ["ep-tensormesh.json", "https://edge-01.f.tensormesh.app/api/miners"],
   ["ep-mintfleet.json", "https://flop.mintfleet.app/api/miners"],
   ["ep-trackingport.json", "https://flop.trackingport.com/api/miners"],
+  ["ep-flopmesh-ads.json", "https://flopmesh.com/api/endpoint-ads?all=1"],
+  ["ep-hayes-all.json", "https://hayesfloptribe.com/api/miners?all=1"],
+  ["ep-hayes.json", "https://hayesfloptribe.com/api/miner-endpoints"],
 ];
 export async function refreshTables(log = () => {}) {
   const { statSync } = await import("node:fs");
@@ -141,8 +144,10 @@ function entries() {
   for (const m of readJson(join(STATE, "ep-trackingport.json"), {}).miners || [])
     if ((m.models || []).includes(MODEL))
       push({ miner: m.address, endpoint: m.endpoint, model: MODEL, minEscrow: null, waiting: m.waiting ?? 0, inProgress: m.open ?? 0, freePlaces: null, settled24h: m.settled24h ?? null, source: "trackingport" });
-  for (const m of readJson(join(STATE, "ep-hayes.json"), {}).miners || [])
-    push({ miner: m.miner, endpoint: m.endpoint, model: m.model, minEscrow: num(m.minEscrowFlop), waiting: 0, inProgress: 0, freePlaces: null, accountId: m.account_id, source: "hayes" });
+  // Expanded sources on already-authorized domains; multi-schema rows,
+  // no directory-busy filtering (bare open checks on-chain capacity).
+  for (const [file, source] of [["ep-flopmesh-ads.json", "flopmesh-ads"], ["ep-hayes-all.json", "hayes-all"], ["ep-hayes.json", "hayes"]])
+    for (const e of parsePoolRows(poolRowsFrom(readJson(join(STATE, file), {})), MODEL, source)) push(e);
   return out;
 }
 

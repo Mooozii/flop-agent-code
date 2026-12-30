@@ -435,3 +435,76 @@ export function coopCloseAccepted(err) {
     || /channel close is in progress/i.test(msg)
     || /channel changed during retirement/i.test(msg);
 }
+
+// ---- Batch B v2 ----
+// reconcileSpendJournal report: {debited, unresolved, channels[]};
+// closed iff our channel record state === "closed".
+export function reportChannelClosed(report, channelId) {
+  if (!report || !channelId) return false;
+  return (report.channels ?? []).some((c) =>
+    String(c.channel).toLowerCase() === String(channelId).toLowerCase() && c.state === "closed");
+}
+export const estTokens = (msgs) =>
+  Math.ceil(msgs.reduce((n, m) => n + m.content.length, 0) / 3.5);
+// Assemble rotating corpora to >=112k chars, cap 120k.
+export function assembleCorpus(corpora, startIdx, target = 112000, cap = 120000) {
+  if (!corpora?.length) return { title: "science", body: "" };
+  const i = ((startIdx % corpora.length) + corpora.length) % corpora.length;
+  const main = corpora[i];
+  let body = main.body || "";
+  let j = i;
+  while (body.length < target && corpora.length > 1) {
+    j = (j + 1) % corpora.length;
+    body += `\n\n--- ${corpora[j].title} ---\n` + (corpora[j].body || "").slice(0, target - body.length + 8000);
+    if (j === i) break;
+  }
+  return { title: main.title, body: body.slice(0, cap) };
+}
+// Build turn messages from corpusBody only; shrinking corpusBody and
+// rebuilding keeps the trailing task + /no_think always intact
+// (never slice assembled message content).
+export function buildTurnMessages(turn, title, corpusBody, lastAssistant, followups) {
+  const system = { role: "system", content: "You are a meticulous analyst. Answer precisely, cite details from the provided text, and build on earlier answers. /no_think" };
+  if (turn === 0) return [system, { role: "user", content: `Reply with a one-sentence readiness confirmation for a long analysis of ${title}. /no_think` }];
+  if (turn === 1) return [system, { role: "user", content: `Read the following long text carefully.\n\n${corpusBody}\n\nDeep analysis task: explain the central mechanisms, evidence, magnitudes and open problems in this text, citing specific details throughout. /no_think` }];
+  return [system,
+    { role: "user", content: `Reference text (${title}):\n\n${corpusBody}\n\nAnswer follow-ups from this text and the previous answer. /no_think` },
+    { role: "assistant", content: lastAssistant || "(previous answer unavailable)" },
+    { role: "user", content: followups[(turn - 2) % followups.length] + " /no_think" }];
+}
+// Slow-turn policy: >200s with >=2 done => stop-profit break;
+// first slow (>150s) proportional shrink toward 100s; second break.
+export function slowTurnDecision(secs, turnsDone, slowCount) {
+  if (secs <= 150) return { action: "continue" };
+  if (secs > 200 && turnsDone >= 2) return { action: "break", reason: "slow_turn_deadline" };
+  if (slowCount >= 1) return { action: "break", reason: "slow_turn_close" };
+  const ratio = Math.min(0.80, Math.max(0.45, 100 / secs));
+  return { action: "shrink", ratio };
+}
+export const settleableGn = (allowRate, windowBlocks) =>
+  BigInt(allowRate) * (BigInt(windowBlocks) > 100n ? BigInt(windowBlocks) - 100n : 0n);
+// Multi-schema operator row parser (flopmesh ads / hayes all).
+export function parsePoolRows(rows, model, source) {
+  const out = [];
+  const num = (v) => (v === null || v === undefined || v === "" ? null : Number(v));
+  for (const m of rows || []) {
+    const miner = m.miner ?? m.miner_address ?? m.address;
+    const endpoint = m.endpoint ?? m.url;
+    const hasModel = m.model === model || (Array.isArray(m.models) && m.models.includes(model));
+    if (!miner || !endpoint || !hasModel) continue;
+    out.push({
+      miner, endpoint, model,
+      minEscrow: num(m.minEscrowFlop ?? m.min_escrow_flop ?? m.minEscrow ?? m.min_escrow),
+      waiting: m.waiting ?? 0, inProgress: m.in_progress ?? m.inProgress ?? m.open ?? 0,
+      freePlaces: num(m.capacity_free_slots ?? m.freeSlots),
+      readyFlag: m.ready === true,
+      accountId: m.account_id ?? m.accountId,
+      source,
+    });
+  }
+  return out;
+}
+export function poolRowsFrom(data) {
+  if (Array.isArray(data)) return data;
+  return data?.data || data?.ads || data?.endpoints || data?.miners || [];
+}

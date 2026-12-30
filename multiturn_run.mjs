@@ -1,14 +1,14 @@
 // multiturn_run.mjs — FLOP Testnet multi-turn Batch B (2026-12-28).
 // 100x surplus, pure cooperative settlement: escrow 1.0 hard cap, no
-// topUp (max=min=budget=1.0, beforeSpend refuses topUp), parallel 1
-// until 2 consecutive settled-PAID with on-chain voucher increase,
-// then parallel 2. MIN_BALANCE 15 + survival floor gate non-unlock
+// topUp (max=min=budget=1.0, beforeSpend refuses topUp), parallel
+// fixed 1 in multi-process mode (wallet spend.lock). MIN_BALANCE 15
+// + survival floor gate non-unlock
 // spend. Fee gate 100x (maxFeeMultiplierRaw 100n*10n**18n).
 // settle-watch paymentInfo hard gate: forceSettle+finalize estimated
 // fees >1.5 FLOP => never auto-submit, ALERT + keep journal claim.
-// 12-turn prefill engine: Turn0 warmup max64, Turn1 long corpus
-// analysis, Turns2-12 follow-ups, /no_think, max_tokens 256, sliding
-// context (corpus first turn + latest pair) within max_model_len-1500.
+// 15-turn prefill engine (v2): Turn0 warmup max64, Turn1 long corpus
+// (~112k chars) analysis, Turns2-14 follow-ups, /no_think,
+// max_tokens 256, sliding context within max_model_len-2500.
 // Multi-turn channels never enter state/open-channels.txt except
 // 0-receipt handoff; channel_timeout excludes maxDuration >=1800
 // structurally (zero-receipt handoff exempt). Bare openChannel only:
@@ -50,7 +50,9 @@ import {
   allowanceGuardDecision, expiredUnresolvedSpends, rawTxOutcomeDecision,
   parseMtTxEraBlocks, shorterEraDecision, makePatientSubmitter,
   makeTrackOutcome, rawBlockTxFound, slotLimitFor, MAX_PARALLEL,
-  hasReserveEntry, buildCoopClaim, coopCloseAccepted,
+  hasReserveEntry, buildCoopClaim, coopCloseAccepted, validChallenge,
+  reportChannelClosed, estTokens, assembleCorpus, buildTurnMessages,
+  slowTurnDecision, settleableGn,
 } from "./local/multiturn_helpers.mjs";
 
 const cc = sdk.computeChannel;
@@ -58,8 +60,8 @@ const BASE = "/home/hatch/workspace/flop-testnet";
 const MT = `${BASE}/state/multiturn`;
 const MODEL = "qwen/qwen3-14b";
 const ESCROW = 1_000_000_000_000_000_000n; // exactly 1.0 FLOP in planck
-const MT_WINDOW_DESIRED_SECS = 3600, MT_WINDOW_MIN_SECS = 1800;
-const TURNS = 13; // Turn0 warmup + Turn1 corpus + Turns2-12 follow-ups
+const MT_WINDOW_DESIRED_SECS = 6000, MT_WINDOW_MIN_SECS = 1800;
+const TURNS = 15; // Turn0 warmup + Turn1 corpus + Turns2-14 follow-ups (never >15: Turn16+ extra sampling)
 const FEE_GATE_X = 100, MIN_BALANCE = 15;
 const SETTLE_FEE_GATE = 1.5; // forceSettle+finalize paymentInfo sum cap
 const GENESIS = "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800";
@@ -370,9 +372,18 @@ async function escrowWindowPlan(api, miner, fallbackRate) {
   if (windowBlocks > maxBlocksByEscrow) windowBlocks = maxBlocksByEscrow;
   const windowSeconds = Number(windowBlocks * blockMs / 1000n);
   const floorPlanck = rate * windowBlocks * tariff;
-  const plan = { miner, rate: rate.toString(), tariff: tariff.toString(), windowBlocks: windowBlocks.toString(), windowSeconds, floorPlanck: floorPlanck.toString(), escrowPlanck: ESCROW.toString() };
+  let allowRate = rate;
+  try {
+    const bc = await api.query.hwCalibration.benchmarkBurstCaps.at(finHash, miner);
+    const v = bc?.isSome ? bc.unwrap() : bc;
+    const cap = v?.capGflopsPerSec ? BigInt(v.capGflopsPerSec.toString()) : null;
+    if (cap && cap > 0n && cap < allowRate) allowRate = cap;
+  } catch {}
+  const settleable = settleableGn(allowRate, windowBlocks);
+  const plan = { miner, rate: rate.toString(), tariff: tariff.toString(), windowBlocks: windowBlocks.toString(), windowSeconds, floorPlanck: floorPlanck.toString(), escrowPlanck: ESCROW.toString(), allowRate: allowRate.toString(), settleableGn: settleable.toString() };
   if (floorPlanck > ESCROW) throw new Error(`escrow window floor ${floorPlanck} exceeds ESCROW ${ESCROW}`);
   if (windowSeconds < MT_WINDOW_MIN_SECS) throw new Error(`escrow window ${windowSeconds}s < ${MT_WINDOW_MIN_SECS}s at rate ${rate} (bare floor would exceed escrow 1.0); skipping miner`);
+  if (settleable < 10_000_000n) throw new Error(`settleableGn ${settleable} < 10M at allowRate ${allowRate} window ${windowBlocks}; skipping miner pre-open`);
   return plan;
 }
 
@@ -473,16 +484,8 @@ function nextCorpus() {
   const cur = readJson(idxFile, { next: 0 });
   const i = CORPORA.length ? cur.next % CORPORA.length : 0;
   writeJson(idxFile, { next: i + 1 });
-  const main = CORPORA[i] || { title: "science", body: "" };
-  // assemble ~48k chars (~12k tokens) from rotating real long texts
-  let body = main.body || "";
-  let j = i;
-  while (body.length < 48000 && CORPORA.length > 1) {
-    j = (j + 1) % CORPORA.length;
-    body += `\n\n--- ${CORPORA[j].title} ---\n` + (CORPORA[j].body || "").slice(0, 48000 - body.length);
-    if (j === i) break;
-  }
-  return { title: main.title, body: body.slice(0, 64000) };
+  // assemble >=112k chars (~28-31k tokens), cap 120k, rotating texts
+  return assembleCorpus(CORPORA, i);
 }
 const FOLLOWUPS = [
   "Identify the three most important causal mechanisms in the text and explain how they interact, citing specific details.",
@@ -496,11 +499,13 @@ const FOLLOWUPS = [
   "Re-derive the central result from first principles in outline, naming every assumption.",
   "What would a skeptical expert challenge first, and how strong is the reply from the text?",
   "Give a final synthesis: the five ideas to retain, each with its strongest supporting evidence from the text.",
+  "Map the dependency graph: which results in the text collapse if one key assumption or measurement is wrong?",
+  "Translate the central mechanism into a concrete numerical example end-to-end, showing every intermediate quantity.",
+  "What has changed most recently in this field according to the text, and what would the next decisive measurement look like?",
 ];
 const cleanText = (s) => String(s || "")
   .replace(/<think>[\s\S]*?<\/think>/gi, "")
   .split("\n").filter((line, i, a) => line.trim() === "" || a.indexOf(line) === i).join("\n").trim();
-const estTokens = (msgs) => Math.ceil(msgs.reduce((n, m) => n + m.content.length, 0) / 4);
 
 // minerFetch: unsigned requests (incl. the 401 handshake that hands
 // back x-flop-session-challenge) pass through untouched. Signed
@@ -565,7 +570,7 @@ async function session(id) {
     const catalog0 = await cc.fetchCatalog("https://gateway.testnet.flop.network", fetch);
     const entry0 = catalog0.find((c) => c.id === MODEL);
     if (!entry0) throw new Error("model not in catalog");
-    const maxModelLen = entry0.contextLength || entry0.max_model_len || 40960;
+    const maxModelLen = entry0.contextLength || entry0["x-flop"]?.serving_profile?.max_model_len || entry0.context_length || 40960;
     if (!candidates.length) { rec.status = "failed_preopen"; rec.note = "dynamic pool empty"; save(); return; }
     const corpus = nextCorpus();
     rec.corpus = corpus.title; save();
@@ -627,7 +632,7 @@ async function session(id) {
         log({ event: "escrow_plan", id, attempt, enclaveKey, ...escrowPlan });
         const captured = { channelId: null, key: null };
         const fetchImpl = minerFetch(endpoint, captured);
-        const rt = await cc.createLongSessionRuntime({ api: tapi, endpoint, miner, turnTimeoutSeconds: 600, fetchImpl });
+        const rt = await cc.createLongSessionRuntime({ api: tapi, endpoint, miner, turnTimeoutSeconds: 300, fetchImpl });
         // Capture {channelId, key} BEFORE delegating: connect itself
         // makes signed /session/info + /session/open requests that
         // minerFetch may need to re-sign on 401/503/429.
@@ -649,7 +654,7 @@ async function session(id) {
           windowSeconds: escrowPlan.windowSeconds, minOfferWindowSeconds: Math.min(1200, escrowPlan.windowSeconds), maxLockSeconds: Math.max(7200, escrowPlan.windowSeconds),
           maxChannelPlanck: ESCROW, minChannelPlanck: ESCROW, topUpPlanck: ESCROW,
           budgetPlanck: ESCROW, maxFeeMultiplierRaw: 100n * 10n ** 18n,
-          maxTurns: TURNS, worstCaseTurnGn: worst, turnTimeoutSeconds: 600,
+          maxTurns: TURNS, worstCaseTurnGn: worst, turnTimeoutSeconds: 300,
           // No indexerUrl (bare open, see above). No walletEvidence:
           // SDK 0.19 wallet-reconciliation rejects any spend whose
           // tip !== 0 (atoms(tx.tip) !== 0n), which conflicts with
@@ -676,31 +681,19 @@ async function session(id) {
             if (kind === "open") openGuard.markOpen();
           },
         });
-        const system = { role: "system", content: "You are a meticulous analyst. Answer precisely, cite details from the provided text, and build on earlier answers. /no_think" };
         let corpusBody = corpus.body;
         let totalGn = 0n, slowCount = 0, lastAssistant = "";
         const t0 = Date.now();
         for (let turn = 0; turn < TURNS; turn++) {
-          let messages, maxTokens;
-          if (turn === 0) {
-            messages = [system, { role: "user", content: `Reply with a one-sentence readiness confirmation for a long analysis of ${corpus.title}. /no_think` }];
-            maxTokens = 64;
-          } else if (turn === 1) {
-            messages = [system, { role: "user", content: `Read the following long text carefully.\n\n${corpusBody}\n\nDeep analysis task: explain the central mechanisms, evidence, magnitudes and open problems in this text, citing specific details throughout. /no_think` }];
-            maxTokens = 256;
-          } else {
-            // sliding: corpus first turn + latest Q/A pair only
-            messages = [system,
-              { role: "user", content: `Reference text (${corpus.title}):\n\n${corpusBody}\n\nAnswer follow-ups from this text and the previous answer. /no_think` },
-              { role: "assistant", content: lastAssistant || "(previous answer unavailable)" },
-              { role: "user", content: FOLLOWUPS[turn - 2] + " /no_think" }];
-            maxTokens = 256;
-          }
-          while (estTokens(messages) > maxModelLen - 1500 && corpusBody.length > 8000) {
+          const maxTokens = turn === 0 ? 64 : 256;
+          let messages = buildTurnMessages(turn, corpus.title, corpusBody, lastAssistant, FOLLOWUPS);
+          // Shrink corpusBody only, rebuild messages: trailing task
+          // and /no_think always intact (never slice message content).
+          while (estTokens(messages) > maxModelLen - 2500 && corpusBody.length > 8000) {
             corpusBody = corpusBody.slice(0, Math.floor(corpusBody.length * 0.8));
-            messages = messages.map((m) => m.role === "user" && m.content.includes(corpus.title) ? { ...m, content: m.content.slice(0, Math.floor(m.content.length * 0.85)) } : m);
+            messages = buildTurnMessages(turn, corpus.title, corpusBody, lastAssistant, FOLLOWUPS);
           }
-          const envelope = { version: "flop.chat-turn.v1", model: MODEL, messages, max_tokens: maxTokens };
+          let envelope = { version: "flop.chat-turn.v1", model: MODEL, messages, max_tokens: maxTokens };
           if (turn >= 1) {
             const guard = await allowanceGuard(api, rec, totalGn, worst(envelope));
             if (!guard.ok) {
@@ -709,25 +702,49 @@ async function session(id) {
             }
           }
           let text = ""; const ts = Date.now();
-          let res;
-          try {
-            res = await sess.turn(envelope, { requestId: `${id}-t${turn}`, onText: (s) => { text += s; } });
-          } catch (e) {
-            if (isBudgetOrAllowance(e) && rec.turnsDone >= 1) {
-              log({ event: "budget_allowance_break", id, turn, turnsDone: rec.turnsDone, code: e.code, message: String(e.message || e).slice(0, 300) });
-              break; // allowanceWait + timedClose keep completed turns
+          let res = null, rejectedBreak = false;
+          for (let retry = 0; ; retry++) {
+            try {
+              res = await sess.turn(envelope, { requestId: retry ? `${id}-t${turn}-r${retry}` : `${id}-t${turn}`, onText: (x) => { text += x; } });
+              break;
+            } catch (e) {
+              const rejected = e instanceof cc.MinerTurnRejectedError || e?.name === "MinerTurnRejectedError";
+              if (rejected && retry < 3) {
+                // Pre-inference 400/413: channel not retired, turn
+                // index unmoved. Shrink corpus 0.70x, rebuild, retry
+                // same turn with a fresh requestId.
+                corpusBody = corpusBody.slice(0, Math.max(16000, Math.floor(corpusBody.length * 0.70)));
+                messages = buildTurnMessages(turn, corpus.title, corpusBody, lastAssistant, FOLLOWUPS);
+                envelope = { version: "flop.chat-turn.v1", model: MODEL, messages, max_tokens: maxTokens };
+                log({ event: "turn_rejected_shrink_retry", id, turn, retry: retry + 1, corpusChars: corpusBody.length, message: String(e.message || e).slice(0, 200) });
+                continue;
+              }
+              if (rejected && rec.turnsDone >= 1) {
+                log({ event: "turn_rejected_break", id, turn, turnsDone: rec.turnsDone });
+                rejectedBreak = true; break;
+              }
+              if (isBudgetOrAllowance(e) && rec.turnsDone >= 1) {
+                log({ event: "budget_allowance_break", id, turn, turnsDone: rec.turnsDone, code: e.code, message: String(e.message || e).slice(0, 300) });
+                rejectedBreak = true; break;
+              }
+              throw e;
             }
-            throw e;
           }
+          if (rejectedBreak) break; // allowanceWait + timedClose keep completed turns
           const secs = (Date.now() - ts) / 1000;
           totalGn += res.receipt.gN;
           rec.channelId = res.channelId; rec.turnsDone = turn + 1; rec.totalGn = totalGn.toString(); save();
           lastAssistant = cleanText(text).slice(0, 6000);
           log({ event: "turn_done", id, turn, channelId: res.channelId, gN: res.receipt.gN.toString(), totalGn: totalGn.toString(), secs: Math.round(secs) });
-          if (secs > 150) {
+          const slow = slowTurnDecision(secs, rec.turnsDone, slowCount);
+          if (slow.action === "break") {
+            log({ event: slow.reason, id, turn, secs: Math.round(secs) });
+            break;
+          }
+          if (slow.action === "shrink") {
             slowCount++;
-            if (slowCount === 1) { corpusBody = corpusBody.slice(0, Math.floor(corpusBody.length / 2)); log({ event: "slow_turn_shrink", id, turn, secs: Math.round(secs) }); }
-            else { log({ event: "slow_turn_close", id, turn, secs: Math.round(secs) }); break; }
+            corpusBody = corpusBody.slice(0, Math.max(24000, Math.floor(corpusBody.length * slow.ratio)));
+            log({ event: "slow_turn_shrink", id, turn, secs: Math.round(secs), ratio: slow.ratio, corpusChars: corpusBody.length });
           }
         }
         rec.status = "awaiting_settle"; rec.turnsEndedAt = new Date().toISOString(); save();
@@ -739,11 +756,11 @@ async function session(id) {
         // retire() swallows close errors into journal orphaned without
         // throwing; empty/orphaned report + channel still Open on a
         // fresh RPC => zero-gas cooperative close resend right here.
-        const orphaned = !report || (report.orphaned ?? []).some((x) => String(x).toLowerCase() === String(rec.channelId).toLowerCase());
+        const orphaned = !reportChannelClosed(report, rec.channelId);
         if (orphaned && rec.channelId) {
           try {
             const { api: freshApi } = await connectApi({ onSkip: (ep, e) => log({ event: "rpc_skip", endpoint: ep, error: String(e && e.message || e).slice(0, 160) }) });
-            try { await resendCooperativeClose(rec, freshApi); }
+            try { await resendCooperativeClose(rec, freshApi); save(); }
             finally { await freshApi.disconnect().catch(() => {}); }
           } catch (e) { log({ event: "coop_close_resend_error", id, message: String(e.message || e).slice(0, 300) }); }
         }
@@ -950,8 +967,16 @@ async function resendCooperativeClose(rec, api) {
   const c = opt.unwrap();
   const state = c.state.type;
   const endBlock = rec.endBlock ?? Number(ch.endBlock);
-  if (state !== "Open" || head >= endBlock || (rec.allowanceNeedBlock && head < rec.allowanceNeedBlock)) {
-    log({ event: "coop_close_resend_skip", id: rec.id, reason: "not open/allowance window", state, head, endBlock, needBlock: rec.allowanceNeedBlock ?? null });
+  let needBlock = rec.allowanceNeedBlock ?? null;
+  if (!needBlock && claim.aggregateGn > 0n) {
+    const inputs = await readAllowanceInputs(api, rec).catch(() => null);
+    if (inputs?.allowRate > 0n) {
+      needBlock = inputs.authoredOpenedAt + Number((claim.aggregateGn + inputs.allowRate - 1n) / inputs.allowRate) + 2;
+      rec.allowanceNeedBlock = needBlock;
+    }
+  }
+  if (state !== "Open" || head >= endBlock || (needBlock && head < Math.min(needBlock, endBlock - 100))) {
+    log({ event: "coop_close_resend_skip", id: rec.id, reason: "not open/allowance window", state, head, endBlock, needBlock });
     return false;
   }
   const agentKey = c.agentKey.toHex ? c.agentKey.toHex() : null;
@@ -968,6 +993,10 @@ async function resendCooperativeClose(rec, api) {
   const infoRes = await fetchImpl(`${rec.endpoint}/session/info`, { method: "GET", headers: { "x-flop-session-key": routeKey } });
   const challenge = infoRes.headers.get("x-flop-session-challenge");
   await infoRes.text().catch(() => {});
+  if (!validChallenge(challenge)) {
+    log({ event: "coop_close_resend_skip", id: rec.id, reason: "invalid challenge", status: infoRes.status });
+    return false;
+  }
   const requestHeaders = (method, path, body) => cc.signSessionRequest(key, claim.channelId, method, path, body, challenge);
   rec.lastCoopCloseResendAt = new Date().toISOString();
   log({ event: "coop_close_resend", id: rec.id, channelId: rec.channelId, head, endBlock });

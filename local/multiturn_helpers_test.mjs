@@ -9,6 +9,8 @@ import {
   rawTxOutcomeDecision, parseMtTxEraBlocks, shorterEraDecision,
   makePatientSubmitter, makeTrackOutcome, rawBlockTxFound,
   slotLimitFor, MAX_PARALLEL, hasReserveEntry, coopCloseAccepted,
+  validChallenge, reportChannelClosed, estTokens, assembleCorpus,
+  buildTurnMessages, slowTurnDecision, settleableGn, parsePoolRows, poolRowsFrom,
 } from "./multiturn_helpers.mjs";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -367,5 +369,73 @@ ok("coopCloseAccepted variants", coopCloseAccepted(new Error("miner accepted ret
   ok("rpc picker all-lagging least-lag fallback", pickEndpoint([lag, lag2]) === lag2);
   ok("rpc picker none", pickEndpoint([]) === null && pickEndpoint([null]) === null);
   }
+}
+// ---- Batch B v2 ----
+{
+  const followups = Array.from({ length: 13 }, (_, i) => `Followup ${i}?`);
+  let allOk = true;
+  for (let turn = 0; turn < 15; turn++) {
+    const msgs = buildTurnMessages(turn, "T", "x".repeat(5000), "prev", followups);
+    const last = msgs[msgs.length - 1].content;
+    if (!msgs.every((m) => m.content && !m.content.includes("undefined")) || !last.endsWith("/no_think")) allOk = false;
+  }
+  ok("v2 TURNS=15 messages non-empty no undefined /no_think tail", allOk);
+  const shrunk = buildTurnMessages(5, "T", "y".repeat(16000), "prev", followups);
+  ok("v2 shrink rebuild keeps question + /no_think", shrunk[shrunk.length - 1].content.includes("Followup 3? /no_think"));
+  const corpora = Array.from({ length: 24 }, (_, i) => ({ title: `C${i}`, body: "z".repeat(45000) }));
+  const assembled = assembleCorpus(corpora, 0);
+  ok("v2 corpus assembly >=112k <=120k", assembled.body.length >= 112000 && assembled.body.length <= 120000);
+  let body = assembled.body;
+  let msgs = buildTurnMessages(1, assembled.title, body, "", followups);
+  while (estTokens(msgs) > 40960 - 2500 && body.length > 8000) {
+    body = body.slice(0, Math.floor(body.length * 0.8));
+    msgs = buildTurnMessages(1, assembled.title, body, "", followups);
+  }
+  ok("v2 estTokens/3.5 sliding <= maxModelLen-2500", estTokens(msgs) <= 40960 - 2500
+    && estTokens([{ content: "x".repeat(3500) }]) === 1000);
+  // MinerTurnRejectedError shrink-retry simulation: 0.70x up to 3
+  let cb = 112000, tries = 0, succeeded = false;
+  const fakeTurn = () => { tries++; if (cb > 40000) { const e = new Error("rejected"); e.name = "MinerTurnRejectedError"; throw e; } return true; };
+  for (let retry = 0; ; retry++) {
+    try { succeeded = fakeTurn(); break; }
+    catch (e) {
+      if (e.name === "MinerTurnRejectedError" && retry < 3) { cb = Math.max(16000, Math.floor(cb * 0.70)); continue; }
+      break;
+    }
+  }
+  ok("v2 rejected 0.70x retry succeeds within 3", succeeded && tries <= 4 && cb <= 40000);
+  let cb2 = 112000, broke = false;
+  for (let retry = 0; ; retry++) {
+    try { throw Object.assign(new Error("rejected"), { name: "MinerTurnRejectedError" }); }
+    catch (e) {
+      if (retry < 3) { cb2 = Math.max(16000, Math.floor(cb2 * 0.70)); continue; }
+      broke = true; break; // turnsDone>=1 clean break path
+    }
+  }
+  ok("v2 rejected 3x still refused clean break floor 16000+", broke && cb2 >= 16000);
+  ok("v2 slow 155s shrink ratio", slowTurnDecision(155, 5, 0).action === "shrink"
+    && Math.abs(slowTurnDecision(155, 5, 0).ratio - 100 / 155) < 1e-9);
+  ok("v2 slow 180s shrink ratio floor", slowTurnDecision(180, 5, 0).ratio === Math.max(0.45, 100 / 180));
+  ok("v2 slow 210s deadline break", slowTurnDecision(210, 2, 0).action === "break");
+  ok("v2 slow second break", slowTurnDecision(160, 5, 1).action === "break" && slowTurnDecision(150, 5, 0).action === "continue");
+  ok("v2 settleableGn gate", settleableGn(4000n, 3000n) === 11600000n && settleableGn(4000n, 2000n) < 10000000n);
+  // 6000s window floor <= 1.0: rate 4000, tariff from live plan shape
+  const tariff = 41335978835n, rate = 4000n;
+  const maxBlocks = 1000000000000000000n / (rate * tariff);
+  const windowBlocks = maxBlocks < 3000n ? maxBlocks : 3000n;
+  ok("v2 6000s window floorPlanck <= escrow", rate * windowBlocks * tariff <= 1000000000000000000n);
+  const rows = parsePoolRows(poolRowsFrom({ ads: [
+    { miner_address: "5A", url: "https://a.example", models: ["qwen/qwen3-14b"], min_escrow: 1, freeSlots: 3, accountId: "0x1" },
+    { address: "5B", endpoint: "https://b.example", model: "qwen/qwen3-14b", minEscrowFlop: 0.9, capacity_free_slots: 2, account_id: "0x2" },
+    { miner: "5C", endpoint: "https://c.example", model: "other", minEscrow: 1 },
+  ] }), "qwen/qwen3-14b", "flopmesh-ads");
+  ok("v2 pool multi-schema parse", rows.length === 2 && rows[0].miner === "5A" && rows[0].freePlaces === 3
+    && rows[1].minEscrow === 0.9 && rows[1].accountId === "0x2");
+  ok("v2 poolRowsFrom shapes", poolRowsFrom([1]).length === 1 && poolRowsFrom({ miners: [1, 2] }).length === 2
+    && poolRowsFrom({ endpoints: [1] }).length === 1 && poolRowsFrom(null).length === 0);
+  ok("v2 reportChannelClosed", reportChannelClosed({ channels: [{ channel: "0xABC", state: "closed" }] }, "0xabc")
+    && !reportChannelClosed({ channels: [{ channel: "0xabc", state: "orphaned" }] }, "0xabc")
+    && !reportChannelClosed(null, "0xabc"));
+  ok("v2 validChallenge", validChallenge("a".repeat(64)) && !validChallenge("<html>502</html>") && !validChallenge(null));
 }
 console.log(`multiturn_helpers_test: ${n} PASS`);
