@@ -8,6 +8,7 @@ import {
   allowanceGuardDecision, timeoutExcluded, expiredUnresolvedSpends,
   rawTxOutcomeDecision, parseMtTxEraBlocks, shorterEraDecision,
   makePatientSubmitter, makeTrackOutcome, rawBlockTxFound,
+  slotLimitFor, MAX_PARALLEL, hasReserveEntry, coopCloseAccepted,
 } from "./multiturn_helpers.mjs";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -339,5 +340,32 @@ if (sdk) {
     ok("rotated journalDir reserve succeeds", j2.budgetDebit() === 1_000_000_000_000_000_000n);
     await j2.release();
   } finally { rmSync(root, { recursive: true, force: true }); }
+}
+// parallel fixed 1 (wallet spend.lock), streak never raises it
+ok("slotLimit streak>=2 still 1", MAX_PARALLEL === 1
+  && slotLimitFor({ paused: false, balance: 20, minBalance: 15 }) === 1);
+ok("slotLimit paused/low balance 0", slotLimitFor({ paused: true, balance: 20, minBalance: 15 }) === 0
+  && slotLimitFor({ paused: false, balance: 14, minBalance: 15 }) === 0);
+// pre-reserve zero-spend journal proof
+ok("hasReserveEntry absent pre-reserve", !hasReserveEntry([], "0xabc")
+  && !hasReserveEntry([{ channel: "0xdef" }], "0xabc"));
+ok("hasReserveEntry present post-reserve", hasReserveEntry([{ channel: "0xABC" }], "0xabc"));
+ok("coopCloseAccepted variants", coopCloseAccepted(new Error("miner accepted retirement; awaiting finalized settlement"))
+  && coopCloseAccepted(new Error("x → 409 {\"error\":\"channel close is in progress\"}"))
+  && coopCloseAccepted(new Error("x → 503 busy"))
+  && !coopCloseAccepted(new Error("x → 401 unauthorized")));
+// rpc freshness picker: lagging skipped, all-lagging least-lag fallback
+{
+  let pickEndpoint = null, isFresh = null;
+  try { ({ pickEndpoint, isFresh } = await import("./rpc_failover.mjs")); } catch {}
+  if (!pickEndpoint) { console.log("SKIP rpc picker tests (deps absent)"); }
+  else {
+  const lag = { endpoint: "a", finAgeMs: 58000, finLagBlocks: 29 };
+  const fresh = { endpoint: "b", finAgeMs: 7000, finLagBlocks: 4 };
+  const lag2 = { endpoint: "c", finAgeMs: 40000, finLagBlocks: 20 };
+  ok("rpc picker skips lagging primary", pickEndpoint([lag, fresh, lag2]) === fresh && isFresh(fresh) && !isFresh(lag));
+  ok("rpc picker all-lagging least-lag fallback", pickEndpoint([lag, lag2]) === lag2);
+  ok("rpc picker none", pickEndpoint([]) === null && pickEndpoint([null]) === null);
+  }
 }
 console.log(`multiturn_helpers_test: ${n} PASS`);

@@ -39,24 +39,70 @@ export async function connectEndpoint(endpoint, timeoutMs = 12000) {
       throw new Error(`genesis mismatch ${genesis} != ${TESTNET_GENESIS}`);
     }
     const head = (await withTimeout(api.rpc.chain.getHeader(), timeoutMs, endpoint + ' head')).number.toNumber();
-    return { api, endpoint, genesis, head, latencyMs: Date.now() - t0 };
+    const fresh = await measureFreshness(api, timeoutMs).catch(() => null);
+    return { api, endpoint, genesis, head, latencyMs: Date.now() - t0, ...fresh };
   } catch (e) {
     try { if (api) await api.disconnect(); else await provider.disconnect(); } catch (_) {}
     throw e;
   }
 }
 
-// Try endpoints in order; first genesis-verified connection wins.
-// onSkip(endpoint, error) optional logging hook. Throws if all fail.
+// Finalized-head freshness: SDK signMortal refuses to sign when the
+// finalized head is >16s old, so a lagging endpoint is unusable for
+// spends even when genesis/head look fine.
+export async function measureFreshness(api, timeoutMs = 12000) {
+  const finHash = await withTimeout(api.rpc.chain.getFinalizedHead(), timeoutMs, 'finalizedHead');
+  const [finHeader, ts, bestHeader] = await Promise.all([
+    withTimeout(api.rpc.chain.getHeader(finHash), timeoutMs, 'finHeader'),
+    withTimeout(api.query.timestamp.now.at(finHash), timeoutMs, 'finTimestamp'),
+    withTimeout(api.rpc.chain.getHeader(), timeoutMs, 'bestHeader'),
+  ]);
+  const finHead = finHeader.number.toNumber();
+  return {
+    finHead,
+    finAgeMs: Date.now() - Number(ts.toString()),
+    finLagBlocks: bestHeader.number.toNumber() - finHead,
+  };
+}
+export const isFresh = (c) => c != null && c.finAgeMs <= 14000 && c.finLagBlocks < 24;
+// Pure picker: first fresh candidate in configured order wins; if
+// all lag (chain-wide GRANDPA stall), least-lagging genesis-verified
+// candidate wins so read-only watch/timeout paths stay alive.
+export function pickEndpoint(candidates) {
+  const ok = candidates.filter(Boolean);
+  if (!ok.length) return null;
+  const fresh = ok.find(isFresh);
+  if (fresh) return fresh;
+  return [...ok].sort((a, b) =>
+    (a.finAgeMs ?? Infinity) - (b.finAgeMs ?? Infinity)
+    || (a.finLagBlocks ?? Infinity) - (b.finLagBlocks ?? Infinity))[0];
+}
+
+// Probe endpoints in order with freshness preference: first fresh
+// genesis-verified endpoint wins immediately; lagging endpoints are
+// held as fallback while later endpoints are tried, then the
+// least-lagging fallback is used. onSkip(endpoint, error) optional.
 export async function connectApi({ timeoutMs = 12000, onSkip = null } = {}) {
+  const fallbacks = [];
   let lastErr = null;
   for (const endpoint of RPC_ENDPOINTS) {
     try {
-      return await connectEndpoint(endpoint, timeoutMs);
+      const conn = await connectEndpoint(endpoint, timeoutMs);
+      if (isFresh(conn)) {
+        for (const f of fallbacks) { try { await f.api.disconnect(); } catch (_) {} }
+        return conn;
+      }
+      fallbacks.push(conn);
+      if (onSkip) onSkip(endpoint, new Error(`finalized head lagging finAgeMs=${conn.finAgeMs} finLagBlocks=${conn.finLagBlocks}`));
     } catch (e) {
       lastErr = e;
       if (onSkip) onSkip(endpoint, e);
     }
+  }
+  const best = pickEndpoint(fallbacks);
+  if (best) {
+    for (const f of fallbacks) if (f !== best) { try { await f.api.disconnect(); } catch (_) {} }
+    return best;
   }
   throw lastErr || new Error('no RPC endpoints configured');
 }
@@ -66,6 +112,7 @@ export async function connectApi({ timeoutMs = 12000, onSkip = null } = {}) {
 // after connect and enforce a per-endpoint timeout. A client that
 // resolves after its timeout is disconnected, never used.
 export async function connectSdkClient(sdk, pair, { timeoutMs = 20000, onSkip = null } = {}) {
+  const fallbacks = [];
   let lastErr = null;
   for (const endpoint of RPC_ENDPOINTS) {
     let timedOut = false;
@@ -79,12 +126,25 @@ export async function connectSdkClient(sdk, pair, { timeoutMs = 20000, onSkip = 
         try { await client.api.disconnect(); } catch (_) {}
         throw new Error(`genesis mismatch ${genesis} != ${TESTNET_GENESIS}`);
       }
-      return { client, endpoint, genesis };
+      const fresh = await measureFreshness(client.api, timeoutMs).catch(() => null);
+      const conn = { client, endpoint, genesis, ...fresh };
+      if (isFresh(conn)) {
+        for (const f of fallbacks) { try { await f.client.api.disconnect(); } catch (_) {} }
+        return conn;
+      }
+      fallbacks.push(conn);
+      if (onSkip) onSkip(endpoint, new Error(`finalized head lagging finAgeMs=${conn.finAgeMs} finLagBlocks=${conn.finLagBlocks}`));
+      continue;
     } catch (e) {
       timedOut = true;
       lastErr = e;
       if (onSkip) onSkip(endpoint, e);
     }
+  }
+  const best = pickEndpoint(fallbacks);
+  if (best) {
+    for (const f of fallbacks) if (f !== best) { try { await f.client.api.disconnect(); } catch (_) {} }
+    return best;
   }
   throw lastErr || new Error('no RPC endpoints configured');
 }

@@ -245,9 +245,9 @@ def daily_grant_decision(delta, cleared_ts=None, prev_mtime=0, tx_dup=False):
     if prev_mtime and cleared_ts is not None and cleared_ts >= prev_mtime and delta < 14.0:
         return 'already-accounted'
     return 'clear'
-def late_burn_mirror(candidates, accounted, settled_added, complete=True, burns=(), opened_ms=None):
+def late_burn_mirror(candidates, accounted, settled_added, complete=True, burns=(), opened_ms=None, multiturn_ids=()):
     # Fix3: drop+no new settled+new untracked => 1 burn per channelId dedup
-    cand = [c for c in candidates if c not in accounted]
+    cand = [c for c in candidates if c not in accounted and c not in multiturn_ids]  # multiturn-tracked-no-burn
     if not cand: return (0, list(accounted))
     if not complete or settled_added is None: return (0, list(accounted))
     if settled_added > 0: return (0, list(accounted) + cand)
@@ -582,6 +582,8 @@ cases = [
     ('leakfix3 burn after open matched no double', late_burn_mirror(['0xc1'], [], 0, burns=[2000], opened_ms={'0xc1': 1900000}), (0, ['0xc1'])),
     ('leakfix3 capacity burn before open does not match', late_burn_mirror(['0xc1'], [], 0, burns=[1000], opened_ms={'0xc1': 1900000}), (1, ['0xc1'])),
     ('leakfix3 two new channels two burns', late_burn_mirror(['0xc1', '0xc2'], [], 0), (2, ['0xc1', '0xc2'])),
+    ('late-burn multiturn channel excluded no burn', late_burn_mirror(['0xmt'], [], 0, multiturn_ids={'0xmt'}), (0, [])),
+    ('late-burn multiturn excluded other still burns', late_burn_mirror(['0xmt', '0xc1'], [], 0, multiturn_ids={'0xmt'}), (1, ['0xc1'])),
     ('discover fallback default 600', discover_window(None), 600),
     ('discover fallback explicit 600', discover_window('600'), 600),
     ('discover recent open tracked', discover_recent(2105000, 2105581), True),

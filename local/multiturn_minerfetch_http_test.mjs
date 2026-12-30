@@ -6,7 +6,7 @@ import assert from "node:assert";
 import { createServer } from "node:http";
 import { cryptoWaitReady } from "./node_modules/@polkadot/util-crypto/index.js";
 import * as sdk from "./node_modules/@flop-labs/sdk/dist/index.js";
-import { makeMinerFetch, hexToU8a } from "./multiturn_helpers.mjs";
+import { makeMinerFetch, hexToU8a, buildCoopClaim, coopCloseAccepted } from "./multiturn_helpers.mjs";
 
 const cc = sdk.computeChannel;
 await cryptoWaitReady();
@@ -16,7 +16,7 @@ const channelHex = "0x" + Buffer.from(channelId).toString("hex");
 const STALE = "0".repeat(64);
 let currentChallenge = "a".repeat(64);
 
-const seen = { info: 0, open: [], ack: [] };
+const seen = { info: 0, open: [], ack: [], close: [] }; let closeMode = "settled";
 function signatureValid(req, body) {
   const h = req.headers;
   const msg = cc.sessionRequestMessage(
@@ -62,6 +62,16 @@ const server = createServer((req, res) => {
       }
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify({ ok: true }));
+    }
+    if (path === "/session/close") {
+      const valid = signatureValid(req, body);
+      let parsed = null; try { parsed = JSON.parse(body); } catch {}
+      seen.close.push({ valid, body: parsed, routeKey: req.headers["x-flop-session-key"] });
+      if (closeMode === "409") { res.writeHead(409, { "content-type": "application/json" }); return res.end(JSON.stringify({ error: "channel close is in progress" })); }
+      if (closeMode === "503") { res.writeHead(503, { "content-type": "application/json" }); return res.end(JSON.stringify({ error: "busy" })); }
+      if (closeMode === "accepted") { res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ accepted: true, channelId: channelHex })); }
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ settled: { minerPaid: "850000000000000000" } }));
     }
     res.writeHead(404); res.end();
   });
@@ -114,6 +124,40 @@ try {
   ok("http 503 retry used rotated challenge + valid signature",
     seen.ack.length === 2 && seen.ack[1].challenge === "b".repeat(64) && seen.ack[1].valid === true);
   ok("http 503 header challenge needs no probe", seen.info === 2);
+
+  // 4) Cooperative close resend: payable re-signed as full escrow
+  //    (not journal force-settlement payable), 401 handshake, then
+  //    notifyMinerClose; 409/503/RetirementAccepted are in-flight.
+  await cc.ready();
+  const claim = {
+    channelId, finalRoot: new Uint8Array(32).fill(3), aggregateGn: 4965522n,
+    payable: 99310440000000013n, agentReceiptSig: new Uint8Array(64),
+    claimedMeasuredRoot: new Uint8Array(32).fill(4), transcriptRef: null,
+  };
+  const coop = buildCoopClaim(claim, "1000000000000000000", key, cc.receiptMessage);
+  ok("coop claim payable is escrow not force payable", coop.payable === 1000000000000000000n);
+  const routeKey = "0x" + "d".repeat(64);
+  const info = await minerFetch(`${endpoint}/session/info`, { headers: { "x-flop-session-key": routeKey } });
+  const challenge = info.headers.get("x-flop-session-challenge");
+  await info.text();
+  ok("coop close 401 handshake challenge", info.status === 401 && challenge === currentChallenge);
+  const requestHeaders = (m, p2, b) => cc.signSessionRequest(key, channelId, m, p2, b, challenge);
+  const settled = await cc.notifyMinerClose(endpoint, coop, { "x-flop-session-key": routeKey },
+    AbortSignal.timeout(30000), requestHeaders, minerFetch);
+  ok("coop close settled via fake miner", settled?.minerPaid === "850000000000000000");
+  ok("coop close wire payable escrow + valid sig + routeKey",
+    seen.close[0].body.payable === "1000000000000000000" && seen.close[0].valid === true
+    && seen.close[0].routeKey === routeKey);
+  for (const mode of ["409", "503", "accepted"]) {
+    closeMode = mode;
+    let err = null;
+    try {
+      await cc.notifyMinerClose(endpoint, coop, { "x-flop-session-key": routeKey },
+        AbortSignal.timeout(30000), requestHeaders, minerFetch);
+    } catch (e) { err = e; }
+    ok(`coop close ${mode} accepted in-flight`, coopCloseAccepted(err));
+  }
+  closeMode = "settled";
 } finally {
   await new Promise((r) => server.close(r));
 }

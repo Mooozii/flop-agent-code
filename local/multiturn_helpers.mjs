@@ -392,3 +392,46 @@ export function rawBlockTxFound(body, height, txHash, hashHex) {
   const want = String(txHash).toLowerCase();
   return body.extrinsics.some((x) => hashHex(x).toLowerCase() === want);
 }
+
+// Multi-process sessions: SDK FileSpendJournal.acquire() holds the
+// wallet-global ~/.flop/payers/<hash>/spend.lock until sess.close(),
+// so a second --session subprocess always hits JOURNAL_LOCKED (plus
+// same-wallet nonce races). Parallel is fixed at 1 regardless of
+// streak; streak/voucherStreak keep recording validation progress.
+export const MAX_PARALLEL = 1;
+export function slotLimitFor({ paused, balance, minBalance }) {
+  if (paused || balance < minBalance) return 0;
+  return MAX_PARALLEL;
+}
+// Pre-reserve zero-spend proof: LongSession.buy() putChannel(opening)
+// then prepare()->reserve(). Any throw before reserve leaves NO
+// spend entry for the channel in journal entries. Entries present
+// => reserve happened => fail-closed (only OPEN_TX_DEAD retries).
+export function hasReserveEntry(entries, channelId) {
+  if (!Array.isArray(entries) || !channelId) return false;
+  const want = String(channelId).toLowerCase();
+  return entries.some((e) => String(e?.channel ?? "").toLowerCase() === want);
+}
+// Cooperative close claim: payable MUST be full escrow re-signed as
+// agent receipt, never the journal force-settlement two-part payable.
+export function buildCoopClaim(claim, escrow, key, receiptMessage) {
+  const payable = BigInt(escrow);
+  return {
+    channelId: claim.channelId, finalRoot: claim.finalRoot,
+    aggregateGn: claim.aggregateGn, payable,
+    agentReceiptSig: key.sign(receiptMessage(claim.channelId, claim.finalRoot, claim.aggregateGn, payable)),
+    claimedMeasuredRoot: claim.claimedMeasuredRoot,
+    transcriptRef: claim.transcriptRef ?? null,
+  };
+}
+// Miner already accepted / is processing the cooperative close:
+// RetirementAccepted, 503, or 409 close-in-progress are in-flight,
+// not failures.
+export function coopCloseAccepted(err) {
+  if (!err) return false;
+  if (err.name === "RetirementAccepted" || /accepted retirement/i.test(String(err.message || err))) return true;
+  const msg = String(err.message || err);
+  return /\b503\b/.test(msg) || /\b409\b/.test(msg)
+    || /channel close is in progress/i.test(msg)
+    || /channel changed during retirement/i.test(msg);
+}

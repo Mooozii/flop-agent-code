@@ -42,14 +42,15 @@ import { Keyring } from "./local/node_modules/@polkadot/keyring/index.js";
 import { cryptoWaitReady, blake2AsHex } from "./local/node_modules/@polkadot/util-crypto/index.js";
 import * as sdk from "./local/node_modules/@flop-labs/sdk/dist/index.js";
 import { withTxLock } from "./local/tx_lock.mjs";
-import { connectSdkClient } from "./local/rpc_failover.mjs";
+import { connectSdkClient, connectApi } from "./local/rpc_failover.mjs";
 import { buildPool, probeInfo, FLOPSCAN_UA } from "./local/multiturn_pool.mjs";
 import {
   makeMinerFetch, hexToU8a, normalizeEnclaveKeyHex, createOpenGuard,
   captureChannelRecord, isFrozenOrUnconfirmed, isBudgetOrAllowance,
   allowanceGuardDecision, expiredUnresolvedSpends, rawTxOutcomeDecision,
   parseMtTxEraBlocks, shorterEraDecision, makePatientSubmitter,
-  makeTrackOutcome, rawBlockTxFound,
+  makeTrackOutcome, rawBlockTxFound, slotLimitFor, MAX_PARALLEL,
+  hasReserveEntry, buildCoopClaim, coopCloseAccepted,
 } from "./local/multiturn_helpers.mjs";
 
 const cc = sdk.computeChannel;
@@ -315,9 +316,11 @@ function projectedAfterOpen(f) { return f.balance - 1.0 - openFeeEst(f) - tipFlo
 function survivalFloor(f) { return 2 * (0.55 + openFeeEst(f) + tipFlop(f.multX)) + 0.25; }
 function reserveOk(f) { return projectedAfterOpen(f) >= survivalFloor(f); }
 function slotLimit(balance) {
-  const r = ramp();
-  if (r.paused || balance < MIN_BALANCE) return 0;
-  return (r.streak >= 2 && (r.voucherStreak ?? 0) >= 2) ? 2 : 1;
+  // Fixed parallel 1 in multi-process mode: SDK FileSpendJournal
+  // holds the wallet-global spend.lock until sess.close(), a second
+  // --session subprocess would always JOURNAL_LOCKED. Streak keeps
+  // recording validation, it no longer raises parallelism.
+  return slotLimitFor({ paused: ramp().paused, balance, minBalance: MIN_BALANCE });
 }
 function activeCount() {
   return channels().filter((c) => {
@@ -532,7 +535,7 @@ async function session(id) {
   // so two simultaneous spawns cannot both abort or both spend.
   {
     const r = ramp();
-    const lim = (r.streak >= 2 && (r.voucherStreak ?? 0) >= 2) ? 2 : 1;
+    const lim = MAX_PARALLEL; // fixed 1: wallet spend.lock, see slotLimit
     const earlier = all.filter((c) => c.id !== id && c.status === "running" && pidAlive(c.pid)
       && (Date.parse(c.startedAt) < Date.parse(rec.startedAt)
         || (Date.parse(c.startedAt) === Date.parse(rec.startedAt) && c.id < id)));
@@ -733,6 +736,17 @@ async function session(id) {
         const report = await timedClose(sess, id);
         if (report) log({ event: "closed", id, debited: report.debited.toString(), unresolved: report.unresolved, channels: report.channels });
         rec.closeAttemptedAt = new Date().toISOString(); save();
+        // retire() swallows close errors into journal orphaned without
+        // throwing; empty/orphaned report + channel still Open on a
+        // fresh RPC => zero-gas cooperative close resend right here.
+        const orphaned = !report || (report.orphaned ?? []).some((x) => String(x).toLowerCase() === String(rec.channelId).toLowerCase());
+        if (orphaned && rec.channelId) {
+          try {
+            const { api: freshApi } = await connectApi({ onSkip: (ep, e) => log({ event: "rpc_skip", endpoint: ep, error: String(e && e.message || e).slice(0, 160) }) });
+            try { await resendCooperativeClose(rec, freshApi); }
+            finally { await freshApi.disconnect().catch(() => {}); }
+          } catch (e) { log({ event: "coop_close_resend_error", id, message: String(e.message || e).slice(0, 300) }); }
+        }
         return;
       } catch (e) {
         lastErr = e;
@@ -757,6 +771,22 @@ async function session(id) {
           rec.status = "awaiting_settle"; rec.turnsEndedAt = rec.turnsEndedAt || new Date().toISOString(); rec.closeAttemptedAt = new Date().toISOString(); save();
           alert(`multiturn ${id} channel ${rec.channelId} error after turn ${rec.turnsDone} (${msg.slice(0, 200)}); cooperative close attempted, settle-watch owns it`);
           return;
+        }
+        if (rec.turnsDone < 2 && rec.channelId && Array.isArray(journalEntries(rec)) && !hasReserveEntry(journalEntries(rec), rec.channelId)) {
+          // Pre-reserve throw (e.g. signMortal finalized-head refusal):
+          // journal entries hold no spend entry for this channel, so
+          // nothing was signed/submitted/debited; captured channelId
+          // is only the derived id. Zero-spend: no open-channels.txt,
+          // no zero-receipt handoff; rotate journal, next candidate.
+          // With a reserve entry present this never fires (fail-closed:
+          // only OPEN_TX_DEAD retries, rest handoff/frozen).
+          log({ event: "presign_refused_zero_spend", id, attempt, miner, channelId: rec.channelId, message: msg.slice(0, 200) });
+          rec.channelId = null; rec.endBlock = null;
+          openGuard.markDeadOpen();
+          if (journal) await journal.release().catch(() => {});
+          rec.journalDir = `${MT}/journal-${id}-a${attempt + 1}`;
+          save();
+          continue;
         }
         if (e.code === "OPEN_TX_DEAD" && rec.turnsDone < 2) {
           // Patient-proven dead open: era expired unincluded, zero
@@ -864,6 +894,7 @@ async function allowanceWait(api, rec, totalGn) {
       if (!inputs || !inputs.allowRate || inputs.allowRate <= 0n) return;
       const { head, authoredOpenedAt, endBlock, allowRate } = inputs;
       const needBlock = authoredOpenedAt + Number((totalGn + allowRate - 1n) / allowRate) + 2;
+      if (rec.allowanceNeedBlock !== needBlock) { rec.allowanceNeedBlock = needBlock; saveChannels(channels().map((c) => c.id === rec.id ? { ...c, allowanceNeedBlock: needBlock } : c)); }
       const target = Math.min(needBlock, endBlock - 100);
       log({ event: "allowance_wait", id: rec.id, head, needBlock, endBlock, target });
       if (head >= target) return;
@@ -884,6 +915,75 @@ function journalClaim(rec) {
     }
   } catch (e) { log({ event: "journal_read_error", id: rec.id, message: String(e.message || e).slice(0, 200) }); }
   return null;
+}
+function journalEntries(rec) {
+  try {
+    for (const name of readdirSync(rec.journalDir)) {
+      if (!name.endsWith(".json")) continue;
+      const d = readJson(`${rec.journalDir}/${name}`, null);
+      if (d && Array.isArray(d.entries)) return d.entries;
+    }
+  } catch {}
+  return null; // unreadable journal: caller requires Array.isArray, fail-closed
+}
+// Zero-gas cooperative close resend (pure HTTP, never forceSettle):
+// recover session key from journal, verify Open + agentKey + allowance
+// window on finalized head, re-sign payable=escrow receipt, handshake
+// 401 challenge, notifyMinerClose via minerFetch. RetirementAccepted /
+// 503 / 409 close-in-progress count as accepted in-flight.
+async function resendCooperativeClose(rec, api) {
+  let ch = null;
+  for (const name of readdirSync(rec.journalDir)) {
+    if (!name.endsWith(".json")) continue;
+    const d = readJson(`${rec.journalDir}/${name}`, null);
+    ch = d?.channels?.find((c) => c.channel === rec.channelId) ?? d?.channels?.[0] ?? null;
+    if (ch) break;
+  }
+  if (!ch?.claim || !ch.sessionSeed) { log({ event: "coop_close_resend_skip", id: rec.id, reason: "no claim/sessionSeed" }); return false; }
+  await cc.ready();
+  const key = cc.SessionKey.fromSeed(hexToU8a(ch.sessionSeed));
+  const claim = cc.decodeJournalValue(ch.claim);
+  const finHash = await api.rpc.chain.getFinalizedHead();
+  const head = (await api.rpc.chain.getHeader(finHash)).number.toNumber();
+  const opt = await api.query.computeChannel.channels.at(finHash, rec.channelId);
+  if (!opt?.isSome) { log({ event: "coop_close_resend_skip", id: rec.id, reason: "channel absent", head }); return false; }
+  const c = opt.unwrap();
+  const state = c.state.type;
+  const endBlock = rec.endBlock ?? Number(ch.endBlock);
+  if (state !== "Open" || head >= endBlock || (rec.allowanceNeedBlock && head < rec.allowanceNeedBlock)) {
+    log({ event: "coop_close_resend_skip", id: rec.id, reason: "not open/allowance window", state, head, endBlock, needBlock: rec.allowanceNeedBlock ?? null });
+    return false;
+  }
+  const agentKey = c.agentKey.toHex ? c.agentKey.toHex() : null;
+  const sessionPub = "0x" + Buffer.from(key.publicKey).toString("hex");
+  if (!agentKey || agentKey.toLowerCase() !== sessionPub.toLowerCase()) {
+    log({ event: "coop_close_resend_skip", id: rec.id, reason: "agentKey mismatch" });
+    return false;
+  }
+  const enclaveKey = c.enclaveKey.toU8a ? c.enclaveKey.toU8a() : hexToU8a(c.enclaveKey.toHex());
+  const routeKey = cc.sessionRouteKey(enclaveKey);
+  const coopClaim = buildCoopClaim(claim, ch.escrow, key, cc.receiptMessage);
+  const captured = { channelId: claim.channelId, key };
+  const fetchImpl = makeMinerFetch(rec.endpoint, captured, { signSessionRequest: cc.signSessionRequest, log });
+  const infoRes = await fetchImpl(`${rec.endpoint}/session/info`, { method: "GET", headers: { "x-flop-session-key": routeKey } });
+  const challenge = infoRes.headers.get("x-flop-session-challenge");
+  await infoRes.text().catch(() => {});
+  const requestHeaders = (method, path, body) => cc.signSessionRequest(key, claim.channelId, method, path, body, challenge);
+  rec.lastCoopCloseResendAt = new Date().toISOString();
+  log({ event: "coop_close_resend", id: rec.id, channelId: rec.channelId, head, endBlock });
+  try {
+    const settled = await cc.notifyMinerClose(rec.endpoint, coopClaim,
+      { "x-flop-session-key": routeKey }, AbortSignal.timeout(180_000), requestHeaders, fetchImpl);
+    log({ event: "coop_close_resend_result", id: rec.id, settled: settled ?? null });
+    return true;
+  } catch (e) {
+    if (coopCloseAccepted(e)) {
+      log({ event: "coop_close_resend_accepted", id: rec.id, message: String(e.message || e).slice(0, 200) });
+      return true;
+    }
+    log({ event: "coop_close_resend_error", id: rec.id, message: String(e.message || e).slice(0, 300) });
+    return false;
+  }
 }
 // Verified 2026-12-28: single-channel flopscan path is 404; minerPaid (planck
 // string) comes from /api/compute-channels?agent=<addr>&limit=50,
@@ -922,7 +1022,7 @@ async function settleOutcome(rec, ok, detail, paidFlop = null, api = null, addr 
       log({ event: "cycle_lock_update", id: rec.id, minerPaid: paid || null, cumulativeMinerPaid: cum });
     } catch {}
     rec.status = "settled_paid";
-    alert(`multiturn ${rec.id} settled PAID ${detail}; streak=${r.streak} voucherStreak=${r.voucherStreak ?? 0}${r.streak >= 2 && (r.voucherStreak ?? 0) >= 2 ? " (parallel 2 unlocked)" : ""}`);
+    alert(`multiturn ${rec.id} settled PAID ${detail}; streak=${r.streak} voucherStreak=${r.voucherStreak ?? 0}${r.streak >= 2 && (r.voucherStreak ?? 0) >= 2 ? " (2/2 validated; parallel stays 1, wallet spend.lock)" : ""}`);
   } else {
     r.streak = 0; r.voucherStreak = 0; r.paused = true; r.pauseReason = `voided ${rec.id}: ${detail}`; saveRamp(r);
     rec.status = "refunded_void";
@@ -1150,6 +1250,13 @@ async function watch() {
         continue;
       }
       if (rec.status === "awaiting_settle" && jc?.claim) {
+        // Zero-gas cooperative close resend first (180s throttle):
+        // miner may never have received /session/close (WS death).
+        const lastResend = rec.lastCoopCloseResendAt ? Date.parse(rec.lastCoopCloseResendAt) : 0;
+        if (Date.now() - lastResend >= 180e3) {
+          await resendCooperativeClose(rec, api).catch((e) =>
+            log({ event: "coop_close_resend_error", id: rec.id, message: String(e.message || e).slice(0, 300) }));
+        }
         const closeAge = rec.closeAttemptedAt ? Date.now() - Date.parse(rec.closeAttemptedAt) : (rec.turnsEndedAt ? Date.now() - Date.parse(rec.turnsEndedAt) : 0);
         const blocksLeft = rec.endBlock ? rec.endBlock - f.head : Infinity;
         if (closeAge > 20 * 60e3 || blocksLeft < 600) {

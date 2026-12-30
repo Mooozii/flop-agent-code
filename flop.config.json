@@ -145,16 +145,19 @@
     "minBalanceToOpen": 15,
     "minRate": 4000,
     "parallelRamp": [
-      1,
-      2
+      1
     ],
+    "maxParallel": "fixed 1 in multi-process mode (SDK FileSpendJournal wallet-global spend.lock held until sess.close(); second --session subprocess would JOURNAL_LOCKED + same-wallet nonce race); streak/voucherStreak keep recording, never raise parallelism",
+    "coopCloseResend": "zero-gas pure-HTTP cooperative close resend in --session tail (timedClose empty/orphaned + still Open on fresh RPC) and --watch awaiting_settle (180s throttle, before forceSettle branch): sessionSeed key recovery, finalized Open+agentKey+allowance window check, payable=escrow re-signed receipt (never force-settlement payable), 401 challenge handshake, notifyMinerClose via minerFetch; RetirementAccepted/503/409 close-in-progress = accepted in-flight",
+    "rpcFreshness": "connectApi/connectSdkClient prefer finalized-fresh endpoints (finAgeMs<=14000 and finLagBlocks<24, genesis verified); lagging primary skipped to backup; all lagging (GRANDPA stall) falls back to least-lagging genesis-verified endpoint",
+    "presignZeroSpend": "pre-reserve throw proven by journal entries holding no spend entry for the channelId (not error-string match): clear channel, rotate journalDir, never open-channels.txt, next candidate; reserve entry present = fail-closed, only OPEN_TX_DEAD retries",
     "pool": {
       "capMin": 4000,
       "coopRateMin": 0.8,
       "flopscanCacheHours": 1,
       "kiyo": "sort-only, never eligibility gate",
       "probeDiscipline": "random-tunnel domains (trycloudflare.com/ngrok-free.app/loca.lt/lhr.life/serveo.net) filtered after entries; direct probeInfo only on ranked gated head after catalog/maxEscrowRate/coop>=0.80/subset>=0.85 gates+sort, batches of 4, max 10 probed, early stop at 4 ready+valid enclaveKey; unprobed tail never admitted; single-turn miner_probe same tunnel filter, batches of 4, max 12, early stop at 5 ready",
-      "batchBStatus": "first live validation passed 2026-12-29 (100x bare open, settled PAID minerPaid 0.85, voucher up); enable at balance>=15 + survival floor, parallel1 until 2 consecutive settled-PAID+voucher increase",
+      "batchBStatus": "two live validations settled PAID (2026-12-29 + 2026-12-30, minerPaid 0.85 each, voucher up both, streak=2 voucherStreak=2); enable at balance>=15 + survival floor; multi-process parallel fixed 1 (wallet spend.lock)",
       "minEscrowMax": 1.0,
       "model": "qwen/qwen3-14b",
       "nonSslip": true,

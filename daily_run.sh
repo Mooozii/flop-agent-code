@@ -511,6 +511,18 @@ for cid, opened_ms in new.items():
     else:
         cand[cid] = {'channelId': cid, 'openedAtMs': opened_ms, 'firstSeenTs': now}
 cand = {k: v for k, v in cand.items() if k not in accounted}
+# Multi-turn channels are tracked in state/multiturn/channels.json, not
+# open-channels.txt; discover sees them as untracked, but their open
+# cost is Batch B escrow+fee, never a single-turn failed burn.
+try:
+    mt_ids = {r.get('channelId') for r in json.load(open(os.path.join(state, 'multiturn', 'channels.json')))}
+except Exception:
+    mt_ids = set()
+for cid in sorted(set(cand) & mt_ids):
+    accounted.append(cid)
+    records.append({'channelId': cid, 'ts': now, 'reason': 'multiturn-tracked-no-burn'})
+    del cand[cid]
+    print(f'late-burn: channel {cid} is a tracked multi-turn channel; no failed-burn recorded')
 def save(pending_list):
     out = {'accountedChannelIds': accounted[-50:], 'pendingCandidates': pending_list, 'records': records[-50:]}
     tmp = path + '.tmp'; json.dump(out, open(tmp, 'w')); os.replace(tmp, path)

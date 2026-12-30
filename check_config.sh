@@ -189,6 +189,11 @@ chk('mt timeout maxDuration>=1800 zeroReceipt exemption', 'Number(maxDuration) >
 chk('batchB signAsync short era tip kept', 'signAsync' in mt and 'shorterEraDecision' in mt and 'MT_TX_ERA_BLOCKS' in mt and 'signedEraOf.set(t.hash.toHex(), shortened)' in mt and 'SPEND_ERA_PERIOD stays 64n' in mt and 'shorterEra 64->32 same birth' in htest)
 chk('mt patient submitter era sync + dead zero spend', 'makePatientSubmitter' in helpers and 'patientSubmitter(new cc.FlopChainSubmitter' in mt and 'finalizedTransactionOutcome' in mt and 'OPEN_TX_DEAD' in mt and 'open_tx_dead_zero_spend' in mt and 'patient eraPeriod synced 32n' in htest and 'patient late finalized recovers' in htest and 'patient dead zero-spend marker' in htest)
 chk('mt close 503 passthrough + raw block scan', 'pathname === "/session/close" && res.status === 503' in helpers and 'session/close 503 passthrough' in htest and 'getBlock.raw' in mt and 'rawBlockTxFound' in mt and 'createType("SignedBlock"' not in mt and 'rawBlock ${name} throws not dead' in htest)
+chk('mt parallel fixed 1 spend.lock', cfg['multiTurn']['parallelRamp'] == [1] and 'MAX_PARALLEL = 1' in helpers and 'slotLimitFor' in mt and 'parallel 2 unlocked' not in mt and '? 2 : 1' not in mt)
+chk('mt coop close resend + rpc freshness', 'resendCooperativeClose' in mt and 'buildCoopClaim' in helpers and 'coopCloseAccepted' in helpers and 'lastCoopCloseResendAt' in mt and 'pickEndpoint' in open('local/rpc_failover.mjs').read() and 'finAgeMs' in open('local/rpc_failover.mjs').read())
+chk('mt presign journal proof', 'hasReserveEntry(journalEntries(rec)' in mt and 'Refusing to sign a spend' not in mt)
+chk('late-burn excludes multiturn', 'multiturn-tracked-no-burn' in open('daily_run.sh').read())
+chk('mt presign refusal zero spend', 'presign_refused_zero_spend' in mt)
 chk('mt dead-open journal rotation + track cursor', 'journal-${id}-a${attempt + 1}' in mt and 'rotated journalDir siblings resolved' in htest and 'makeTrackOutcome' in helpers and 'trackOutcome incremental cursor scans' in htest and 'trackOutcome rpc flap recovers' in htest and 'sdk.FinalizedTransactionError' in mt and 'dist/watch-transaction' not in mt)
 chk('mt helpers tests wired in self_test', 'multiturn_helpers_test.mjs' in selftest and 'multiturn_minerfetch_http_test.mjs' in selftest)
 
