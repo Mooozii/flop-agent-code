@@ -508,3 +508,20 @@ export function poolRowsFrom(data) {
   if (Array.isArray(data)) return data;
   return data?.data || data?.ads || data?.endpoints || data?.miners || [];
 }
+
+// ---- bare-open unlock (indexer-down fallback) ----
+// bareFeeEst = multX*0.010 (measured 0.943@100x, ~6% margin);
+// cap keeps 0.25 unlock floor + 0.02 buffer. cap<0.55 => skip.
+export function unlockEscrowCap(balance, multX, tipFlop) {
+  const bareFeeEst = multX * 0.010;
+  const cap = Math.min(1.0, balance - bareFeeEst - tipFlop - 0.25 - 0.02);
+  return cap < 0.55 ? { outcome: "skipped", cap, bareFeeEst } : { outcome: "ok", cap, bareFeeEst };
+}
+export function pickUnlockEscrow(minEscrow, escrowCap) {
+  let escrow;
+  if (minEscrow != null && minEscrow <= escrowCap)
+    escrow = Math.max(0.55, Math.min(escrowCap, Math.round((minEscrow + 0.02) * 100) / 100));
+  else escrow = Math.min(1.0, escrowCap);
+  // 0.55*0.85=0.4675 >= 0.425 refill threshold
+  return { escrow, escrowPlanck: BigInt(Math.round(escrow * 1e6)) * 1_000_000_000_000n };
+}

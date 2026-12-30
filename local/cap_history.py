@@ -31,12 +31,15 @@ if cache.get('updatedAt') and now - cache['updatedAt'] < TTL and cache.get('mine
 
 miners = set()
 endpoint_of = {}
-for f in ('ep-live.json', 'ep-flopmesh.json', 'ep-tensormesh.json', 'ep-mintfleet.json'):
+for f in ('ep-live.json', 'ep-flopmesh.json', 'ep-tensormesh.json', 'ep-mintfleet.json', 'ep-flopmesh-ads.json', 'ep-hayes-all.json'):
     d = load(os.path.join(STATE, f), {})
-    for m in (d.get('miners') or d.get('data') or []):
-        if m.get('miner'):
-            miners.add(m['miner'])
-            if m.get('endpoint'): endpoint_of[m['miner']] = m['endpoint']
+    rows = d if isinstance(d, list) else (d.get('miners') or d.get('data') or d.get('ads') or d.get('endpoints') or [])
+    for m in rows:
+        miner = m.get('miner') or m.get('miner_address') or m.get('address')
+        ep = m.get('endpoint') or m.get('url')
+        if miner:
+            miners.add(miner)
+            if ep: endpoint_of[miner] = ep
 # Batch A source completion: ep-trackingport.json (address field; 1700+
 # miners — cap fetch set to top 300 by settled24h so hourly refresh stays
 # inside daily_run's 180s timeout; candidate miners beyond that remain
@@ -77,6 +80,21 @@ try:
         print(f"hayesfloptribe source: {len(rows)} candidate miners (third-party, info-proof verified downstream)")
 except Exception as e:
     print(f"hayesfloptribe source fetch failed ({e}); keeping previous ep-hayes.json if any")
+for _file, _url in (('ep-flopmesh-ads.json', 'https://flopmesh.com/api/endpoint-ads?all=1'),
+                    ('ep-hayes-all.json', 'https://hayesfloptribe.com/api/miners?all=1')):
+    try:
+        out = subprocess.run(['curl', '-s', '-m', '25', _url], capture_output=True, text=True, timeout=30).stdout
+        d = json.loads(out)
+        tmp = os.path.join(STATE, _file + '.tmp'); json.dump(d, open(tmp, 'w')); os.replace(tmp, os.path.join(STATE, _file))
+        rows = d if isinstance(d, list) else (d.get('data') or d.get('ads') or d.get('endpoints') or d.get('miners') or [])
+        for m in rows:
+            miner = m.get('miner') or m.get('miner_address') or m.get('address')
+            ep = m.get('endpoint') or m.get('url')
+            if miner: miners.add(miner)
+            if miner and ep: endpoint_of.setdefault(miner, ep)
+        print(f"{_file} source: {len(rows)} rows")
+    except Exception as e:
+        print(f"{_file} fetch failed ({e}); keeping previous if any")
 # also keep previously cached miners
 miners.update((cache.get('miners') or {}).keys())
 if not miners:

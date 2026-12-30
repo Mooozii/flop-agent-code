@@ -298,7 +298,7 @@ async function catalogAdmitted(log) {
   }
 }
 
-export async function buildPool({ log = () => {}, exclude = new Set(), probe = true, maxEscrowRate = null } = {}) {
+export async function buildPool({ log = () => {}, exclude = new Set(), probe = true, maxEscrowRate = null, maxMinEscrow = 1.0 } = {}) {
   await refreshTables(log);
   const funnel = {};
   let pool = entries();
@@ -314,7 +314,7 @@ export async function buildPool({ log = () => {}, exclude = new Set(), probe = t
   }
   pool = [...byMiner.values()].filter((c) => !exclude.has(c.miner));
   funnel.deduped = pool.length;
-  pool = pool.filter((c) => c.minEscrow === null || c.minEscrow <= 1.0);
+  pool = pool.filter((c) => c.minEscrow === null || c.minEscrow <= maxMinEscrow);
   funnel.minEscrowLe1OrUnknown = pool.length;
   funnel.minEscrowUnknown = pool.filter((c) => c.minEscrow === null).length;
   pool = pool.filter((c) => !/sslip\.io/.test(c.endpoint));
@@ -388,6 +388,10 @@ export async function buildPool({ log = () => {}, exclude = new Set(), probe = t
     (b.typicalGn ?? 0) - (a.typicalGn ?? 0) ||
     (b.cap ?? 0) - (a.cap ?? 0);
   gated.sort(rank); nearMiss.sort(rank);
+  if (maxMinEscrow < 1.0) {
+    const known = (c) => (c.minEscrow != null && c.minEscrow <= maxMinEscrow ? 0 : 1);
+    gated.sort((a, b) => known(a) - known(b));
+  }
 
   // Operator diversification: cap any operator at ceil(top/2) of the
   // first 10 slots when alternatives exist; same-tier head shuffle.

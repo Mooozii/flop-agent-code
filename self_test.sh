@@ -271,6 +271,11 @@ def discover_recent(opened_block, fin_head, recent=1800):
     # Recency guard mirror: ancient index opens never newly tracked
     return opened_block is not None and opened_block >= fin_head - recent
 
+def indexer_classify(text):
+    import re
+    if re.search(r'session offer discovery HTTP 50[23]|Reader capacity exhausted', text, re.I):
+        return ('zero-fee', 'no-cooldown', 'no-burn', 'bare-unlock-fallback')
+    return ('other',)
 def settle_gate(force_fee, finalize_fee): return force_fee + finalize_fee <= 1.5
 def pool_gate(coop, closed, subset, subset_n, kiyo, kiyo_n, min_escrow=1.0):
     # kiyo sort-only: never eligibility
@@ -584,6 +589,8 @@ cases = [
     ('leakfix3 two new channels two burns', late_burn_mirror(['0xc1', '0xc2'], [], 0), (2, ['0xc1', '0xc2'])),
     ('late-burn multiturn channel excluded no burn', late_burn_mirror(['0xmt'], [], 0, multiturn_ids={'0xmt'}), (0, [])),
     ('late-burn multiturn excluded other still burns', late_burn_mirror(['0xmt', '0xc1'], [], 0, multiturn_ids={'0xmt'}), (1, ['0xc1'])),
+    ('indexer 503 zero-fee fallback', indexer_classify('session offer discovery HTTP 503 Reader capacity exhausted'), ('zero-fee', 'no-cooldown', 'no-burn', 'bare-unlock-fallback')),
+    ('indexer other not zero-fee', indexer_classify('MinerCapacityFullyReserved'), ('other',)),
     ('discover fallback default 600', discover_window(None), 600),
     ('discover fallback explicit 600', discover_window('600'), 600),
     ('discover recent open tracked', discover_recent(2105000, 2105581), True),

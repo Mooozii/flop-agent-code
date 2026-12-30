@@ -11,6 +11,7 @@ import {
   slotLimitFor, MAX_PARALLEL, hasReserveEntry, coopCloseAccepted,
   validChallenge, reportChannelClosed, estTokens, assembleCorpus,
   buildTurnMessages, slowTurnDecision, settleableGn, parsePoolRows, poolRowsFrom,
+  unlockEscrowCap, pickUnlockEscrow,
 } from "./multiturn_helpers.mjs";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -437,5 +438,27 @@ ok("coopCloseAccepted variants", coopCloseAccepted(new Error("miner accepted ret
     && !reportChannelClosed({ channels: [{ channel: "0xabc", state: "orphaned" }] }, "0xabc")
     && !reportChannelClosed(null, "0xabc"));
   ok("v2 validChallenge", validChallenge("a".repeat(64)) && !validChallenge("<html>502</html>") && !validChallenge(null));
+}
+// bare-open unlock escrow sizing
+{
+  const tip = 0.10;
+  ok("unlock cap bal1.8@100x skipped", unlockEscrowCap(1.8, 100, tip).outcome === "skipped");
+  ok("unlock cap bal2.1@100x cap0.73", Math.abs(unlockEscrowCap(2.1, 100, tip).cap - 0.73) < 1e-9);
+  ok("unlock cap bal3@100x cap1", unlockEscrowCap(3.0, 100, tip).cap === 1.0);
+  ok("unlock cap bal5/12@100x cap1", unlockEscrowCap(5.0, 100, tip).cap === 1.0 && unlockEscrowCap(12.0, 100, tip).cap === 1.0);
+  const c30 = unlockEscrowCap(2.1, 30, 0.03);
+  ok("unlock cap bal2.1@30x ok", c30.outcome === "ok" && Math.abs(c30.cap - 1.0) < 1e-9);
+  const cMid = unlockEscrowCap(1.8, 30, 0.03);
+  ok("unlock cap bal1.8@30x cap1", cMid.outcome === "ok" && cMid.cap === 1.0);
+  ok("unlock cap bal1.4@30x partial", Math.abs(unlockEscrowCap(1.4, 30, 0.03).cap - 0.80) < 1e-9);
+  ok("pick escrow min0.5 -> 0.55 floor", pickUnlockEscrow(0.5, 1.0).escrow === 0.55);
+  ok("pick escrow min0.8 cap0.92 -> 0.82", pickUnlockEscrow(0.8, 0.92).escrow === 0.82);
+  ok("pick escrow unknown -> cap", pickUnlockEscrow(null, 0.92).escrow === 0.92 && pickUnlockEscrow(null, 1.0).escrow === 1.0);
+  ok("pick escrow planck exact", pickUnlockEscrow(0.5, 1.0).escrowPlanck === 550000000000000000n);
+  ok("unlock window floor <= escrow <1800", (() => {
+    const rate = 7118n, tariff = 41335978835n, escrow = 1000000000000000000n;
+    const wb = escrow / (rate * tariff) > 1200n ? 1200n : escrow / (rate * tariff);
+    return wb >= 600n && wb <= 1200n && rate * wb * tariff <= escrow;
+  })());
 }
 console.log(`multiturn_helpers_test: ${n} PASS`);

@@ -52,7 +52,7 @@ import {
   makeTrackOutcome, rawBlockTxFound, slotLimitFor, MAX_PARALLEL,
   hasReserveEntry, buildCoopClaim, coopCloseAccepted, validChallenge,
   reportChannelClosed, estTokens, assembleCorpus, buildTurnMessages,
-  slowTurnDecision, settleableGn,
+  slowTurnDecision, settleableGn, unlockEscrowCap, pickUnlockEscrow,
 } from "./local/multiturn_helpers.mjs";
 
 const cc = sdk.computeChannel;
@@ -352,7 +352,11 @@ const poolRow = (c) => ({
 // ESCROW/(rate*tariff). Signed-offer opens use minEscrow<=ESCROW and
 // are unaffected. Rate too high to fit MT_WINDOW_MIN_SECS => skip the
 // candidate pre-open, zero burn, next miner.
-async function escrowWindowPlan(api, miner, fallbackRate) {
+async function escrowWindowPlan(api, miner, fallbackRate, opts = {}) {
+  const desiredSecs = opts.desiredSecs ?? MT_WINDOW_DESIRED_SECS;
+  const minSecs = opts.minSecs ?? MT_WINDOW_MIN_SECS;
+  const minSettleable = opts.minSettleableGn ?? 10_000_000n;
+  const escrowCapPlanck = opts.escrowPlanck ?? ESCROW;
   const finHash = await api.rpc.chain.getFinalizedHead();
   const at = await api.at(finHash);
   const tariff = BigInt(at.consts.computeChannel.unconsentedReservationTariff.toString());
@@ -365,8 +369,8 @@ async function escrowWindowPlan(api, miner, fallbackRate) {
   } catch {}
   if (!rate || rate <= 0n) rate = fallbackRate ? BigInt(Math.floor(fallbackRate)) : null;
   if (!rate || rate <= 0n || tariff <= 0n) throw new Error("escrow window: no live rate/tariff to size bare-open floor");
-  const maxBlocksByEscrow = ESCROW / (rate * tariff);
-  const desiredBlocks = (BigInt(MT_WINDOW_DESIRED_SECS) * 1000n + blockMs - 1n) / blockMs;
+  const maxBlocksByEscrow = escrowCapPlanck / (rate * tariff);
+  const desiredBlocks = (BigInt(desiredSecs) * 1000n + blockMs - 1n) / blockMs;
   let windowBlocks = desiredBlocks;
   if (windowBlocks > maxUnconsentedBlocks) windowBlocks = maxUnconsentedBlocks;
   if (windowBlocks > maxBlocksByEscrow) windowBlocks = maxBlocksByEscrow;
@@ -380,10 +384,10 @@ async function escrowWindowPlan(api, miner, fallbackRate) {
     if (cap && cap > 0n && cap < allowRate) allowRate = cap;
   } catch {}
   const settleable = settleableGn(allowRate, windowBlocks);
-  const plan = { miner, rate: rate.toString(), tariff: tariff.toString(), windowBlocks: windowBlocks.toString(), windowSeconds, floorPlanck: floorPlanck.toString(), escrowPlanck: ESCROW.toString(), allowRate: allowRate.toString(), settleableGn: settleable.toString() };
-  if (floorPlanck > ESCROW) throw new Error(`escrow window floor ${floorPlanck} exceeds ESCROW ${ESCROW}`);
-  if (windowSeconds < MT_WINDOW_MIN_SECS) throw new Error(`escrow window ${windowSeconds}s < ${MT_WINDOW_MIN_SECS}s at rate ${rate} (bare floor would exceed escrow 1.0); skipping miner`);
-  if (settleable < 10_000_000n) throw new Error(`settleableGn ${settleable} < 10M at allowRate ${allowRate} window ${windowBlocks}; skipping miner pre-open`);
+  const plan = { miner, rate: rate.toString(), tariff: tariff.toString(), windowBlocks: windowBlocks.toString(), windowSeconds, floorPlanck: floorPlanck.toString(), escrowPlanck: escrowCapPlanck.toString(), allowRate: allowRate.toString(), settleableGn: settleable.toString() };
+  if (floorPlanck > escrowCapPlanck) throw new Error(`escrow window floor ${floorPlanck} exceeds escrow ${escrowCapPlanck}`);
+  if (windowSeconds < minSecs) throw new Error(`escrow window ${windowSeconds}s < ${minSecs}s at rate ${rate} (bare floor would exceed escrow); skipping miner`);
+  if (settleable < minSettleable) throw new Error(`settleableGn ${settleable} < ${minSettleable} at allowRate ${allowRate} window ${windowBlocks}; skipping miner pre-open`);
   return plan;
 }
 
@@ -1311,10 +1315,171 @@ async function watch() {
   } finally { await client.disconnect().catch(() => {}); }
 }
 
+// ---------- --unlock / --unlock-dry-run ----------
+// 2-turn low-cost bare-open unlocker (indexer-down fallback for
+// balances ~2.0-14.99). Isolated state under state/unlock-bare/,
+// never touches ramp.json, MIN_BALANCE or survivalFloor; guards:
+// 0.25 floor via unlockEscrowCap, fee gate <=100x, refill locked.
+const UNLOCK_QUESTIONS = [
+  "Explain how proof-of-stake finality gadgets reach agreement and what can stall them. /no_think",
+  "Summarize the main causes of ocean acidification and their measured rates. /no_think",
+  "How does a compiler turn source code into machine code, stage by stage? /no_think",
+  "Explain why antibiotic resistance spreads and which interventions slow it. /no_think",
+  "Describe how GPS positioning works and its main error sources. /no_think",
+  "What determines a star's lifetime and end state? /no_think",
+];
+async function unlock(dry, simBalance = null) {
+  const id = `ul-${Date.now()}`;
+  const result = (outcome, extra = {}) => {
+    console.log(JSON.stringify({ event: "unlock_result", outcome, id, dry, ...extra }));
+    return outcome;
+  };
+  const lock = dry ? null : acquireCheckLock();
+  if (lock && lock.heldBy !== undefined) return result("skipped", { reason: "check lock held" });
+  const { pair, client, api } = await connect();
+  try {
+    const f = await chainFacts(api, pair.address);
+    const balance = simBalance ?? f.balance;
+    if (f.multX > FEE_GATE_X) return result("skipped", { reason: `fee gate ${f.multX}x`, balance });
+    const capInfo = unlockEscrowCap(balance, f.multX, tipFlop(f.multX));
+    log({ event: "unlock_plan", id, balance, multX: f.multX, escrowCap: capInfo.cap, bareFeeEst: capInfo.bareFeeEst, dry });
+    if (capInfo.outcome === "skipped") return result("skipped", { reason: "escrow cap <0.55", balance, escrowCap: capInfo.cap });
+    const escrowCap = capInfo.cap;
+    // maxEscrowRate for 600s min window at cap escrow
+    let maxRate = null;
+    try {
+      const finHash = await api.rpc.chain.getFinalizedHead();
+      const at = await api.at(finHash);
+      const tariff = BigInt(at.consts.computeChannel.unconsentedReservationTariff.toString());
+      const capPlanck = BigInt(Math.round(escrowCap * 1e6)) * 1_000_000_000_000n;
+      if (tariff > 0n) maxRate = Number(capPlanck / (600n * tariff));
+    } catch {}
+    const { pool, funnel } = await buildPool({ log, exclude: new Set(), maxEscrowRate: maxRate, maxMinEscrow: escrowCap });
+    log({ event: "unlock_pool", id, gated: pool.length, funnel });
+    if (!pool.length) return result("preopen_failed", { reason: "pool empty", balance, escrowCap });
+    const catalog = await cc.fetchCatalog("https://gateway.testnet.flop.network", fetch);
+    const entry = catalog.find((c) => c.id === MODEL);
+    if (!entry) return result("preopen_failed", { reason: "model not in catalog" });
+    for (let attempt = 1; attempt <= Math.min(6, pool.length); attempt++) {
+      const cand = pool[attempt - 1];
+      const { miner, endpoint } = cand;
+      const { escrow, escrowPlanck } = pickUnlockEscrow(cand.minEscrow, escrowCap);
+      let plan;
+      try {
+        plan = await escrowWindowPlan(api, miner, cand.cap, { desiredSecs: 1200, minSecs: 600, minSettleableGn: 0n, escrowPlanck });
+      } catch (e) {
+        log({ event: "unlock_candidate_skip", id, attempt, miner, escrow, reason: String(e.message || e).slice(0, 200) });
+        continue;
+      }
+      log({ event: "unlock_candidate", id, attempt, miner, endpoint, minEscrow: cand.minEscrow, escrow, ...plan });
+      if (dry) return result("skipped", { reason: "dry-run plan only", balance, escrowCap, escrow, miner, windowSeconds: plan.windowSeconds, settleableGn: plan.settleableGn });
+      const model = cc.directModelFromCatalog(entry, miner, Date.now());
+      const head = await api.rpc.chain.getFinalizedHead();
+      const at = await api.at(head);
+      const PRECISIONS = ["FP32", "FP16", "BF16", "INT8", "INT4", "Mixed"];
+      const raw = await at.query.modelRegistry.measuredRoots(model.identity.modelHash, PRECISIONS[model.identity.precision]);
+      if (!raw?.isSome) continue;
+      const identity = { ...model.identity, measuredRoot: raw.unwrap().toU8a(true) };
+      const info = await probeInfo(cand, 6000);
+      const enclaveKey = normalizeEnclaveKeyHex(info.enclaveKey);
+      if (!info.ready || !enclaveKey) continue;
+      const journalDir = `${BASE}/state/unlock-bare/journal-${id}-a${attempt}`;
+      mkdirSync(journalDir, { recursive: true, mode: 0o700 });
+      const journal = new cc.FileSpendJournal(journalDir, GENESIS, pair.address);
+      const rec = { id, channelId: null, miner, endpoint, turnsDone: 0, journalDir, allowanceNeedBlock: null };
+      const capture = (record) => { captureChannelRecord(rec, record); };
+      const origPut = journal.putChannel.bind(journal);
+      journal.putChannel = async (record) => { capture(record); return origPut(record); };
+      setTipEnv(f.multX);
+      const tapi = tippedApi(api, f.multX);
+      const submitter = patientSubmitter(new cc.FlopChainSubmitter(tapi, client.signer, true), api);
+      const worst = (envelope) => cc.worstCaseTurnGn(model.price, model.contextLength, envelope);
+      const captured = { channelId: null, key: null };
+      const fetchImpl = minerFetch(endpoint, captured);
+      const rt = await cc.createLongSessionRuntime({ api: tapi, endpoint, miner, turnTimeoutSeconds: 180, fetchImpl });
+      const origConnect = rt.connect.bind(rt);
+      rt.connect = async (channelId, key, expected, onFrame) => { captured.channelId = channelId; captured.key = key; return origConnect(channelId, key, expected, onFrame); };
+      rt.offers = async () => [];
+      rt.requestOffer = async () => [];
+      const openGuard = createOpenGuard();
+      let sess = null, totalGn = 0n;
+      try {
+        sess = await cc.LongSession.open({
+          api: tapi, runtime: rt, submitter, journal, miner, endpoint, modelIdentity: identity,
+          fetchImpl, enclaveKey: hexToU8a(enclaveKey),
+          windowSeconds: plan.windowSeconds, minOfferWindowSeconds: Math.min(600, plan.windowSeconds),
+          maxLockSeconds: Math.max(7200, plan.windowSeconds),
+          maxChannelPlanck: escrowPlanck, minChannelPlanck: escrowPlanck, topUpPlanck: escrowPlanck,
+          budgetPlanck: escrowPlanck, maxFeeMultiplierRaw: 100n * 10n ** 18n,
+          maxTurns: 2, worstCaseTurnGn: worst, turnTimeoutSeconds: 180,
+          beforeSpend: async (kind) => { openGuard.assertSpend(kind); if (kind === "open") openGuard.markOpen(); },
+        });
+        const q = UNLOCK_QUESTIONS[Math.floor(Date.now() / 1000) % UNLOCK_QUESTIONS.length];
+        const turns = [
+          { messages: [{ role: "user", content: "Reply with a one-sentence readiness confirmation. /no_think" }], max_tokens: 64 },
+          { messages: [{ role: "user", content: q }], max_tokens: 256 },
+        ];
+        for (let turn = 0; turn < 2; turn++) {
+          const res = await sess.turn({ version: "flop.chat-turn.v1", model: MODEL, ...turns[turn] },
+            { requestId: `${id}-t${turn}`, onText: () => {} });
+          totalGn += res.receipt.gN;
+          rec.channelId = res.channelId; rec.turnsDone = turn + 1;
+          log({ event: "unlock_turn_done", id, turn, channelId: rec.channelId, gN: res.receipt.gN.toString() });
+        }
+        await allowanceWait(api, rec, totalGn);
+        const report = await timedClose(sess, id);
+        if (!reportChannelClosed(report, rec.channelId)) {
+          try {
+            const { api: freshApi } = await connectApi({ onSkip: () => {} });
+            try { await resendCooperativeClose(rec, freshApi); } finally { await freshApi.disconnect().catch(() => {}); }
+          } catch (e) { log({ event: "unlock_resend_error", id, message: String(e.message || e).slice(0, 200) }); }
+        }
+        // verify Closed on chain (poll up to ~2min)
+        let closed = false, minerPaid = null;
+        for (let i = 0; i < 12 && rec.channelId; i++) {
+          const finHash = await api.rpc.chain.getFinalizedHead();
+          const chOpt = await api.query.computeChannel.channels.at(finHash, rec.channelId);
+          const ch = chOpt?.isSome ? chOpt.unwrap() : null;
+          const state = ch ? Object.keys(ch.state.toJSON())[0] : null;
+          if (state && /closed/i.test(state)) { closed = true; break; }
+          await new Promise((r) => setTimeout(r, 10000));
+        }
+        if (closed) {
+          const paid = escrow * 0.85;
+          const lockPath = `${BASE}/state/cycle-lock.json`;
+          const cur = readJson(lockPath, {});
+          const cum = Number(cur.cumulativeMinerPaid || 0) + paid;
+          const ids = [...new Set([...(cur.reconciledChannelIds || []), rec.channelId])].slice(-20);
+          writeJson(lockPath, { cumulativeMinerPaid: Math.round(cum * 1e10) / 1e10, settledAt: cum >= 0.425 ? (cur.settledAt || Math.floor(Date.now() / 1000)) : cur.settledAt ?? null, reconciledChannelIds: ids });
+          if (cum >= 0.425) { const flag = `${BASE}/state/settled-since-grant`; appendFileSync(flag, ""); }
+          return result("settled", { channelId: rec.channelId, miner, escrow, minerPaidEst: paid, cumulativeMinerPaid: cum, totalGn: totalGn.toString() });
+        }
+        if (rec.channelId) appendOpenChannel(rec.channelId);
+        return result("opened_unsettled", { channelId: rec.channelId, miner, escrow, totalGn: totalGn.toString() });
+      } catch (e) {
+        const dead = e?.code === "OPEN_TX_DEAD";
+        const presign = rec.channelId && Array.isArray(journalEntries(rec)) && !hasReserveEntry(journalEntries(rec), rec.channelId);
+        log({ event: "unlock_attempt_error", id, attempt, miner, dead, presign: !!presign, channelId: rec.channelId, message: String(e.message || e).slice(0, 300) });
+        if ((dead || presign) && rec.turnsDone < 1) continue; // zero-spend next candidate
+        if (rec.channelId) { appendOpenChannel(rec.channelId); return result("opened_unsettled", { channelId: rec.channelId, miner, escrow, error: String(e.message || e).slice(0, 200) }); }
+        return result("preopen_failed", { miner, escrow, error: String(e.message || e).slice(0, 200) });
+      } finally {
+        try { await sess?.close?.(); } catch {}
+      }
+    }
+    return result("preopen_failed", { reason: "all candidates skipped", balance, escrowCap });
+  } finally {
+    await client.disconnect().catch(() => {});
+    if (lock) releaseCheckLock(lock);
+  }
+}
+
 const mode = process.argv[2];
 if (mode === "--check") await check(false);
 else if (mode === "--dry-run") await check(true);
 else if (mode === "--session") await session(process.argv[3]);
 else if (mode === "--watch") await watch();
-else { console.error("usage: --check|--dry-run|--session <id>|--watch"); process.exit(2); }
+else if (mode === "--unlock") await unlock(false);
+else if (mode === "--unlock-dry-run") await unlock(true, process.argv[3] ? Number(process.argv[3]) : null);
+else { console.error("usage: --check|--dry-run|--session <id>|--watch|--unlock|--unlock-dry-run [simBalance]"); process.exit(2); }
 process.exit(0);

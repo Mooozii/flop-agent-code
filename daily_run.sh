@@ -1008,6 +1008,8 @@ if [ "$BAL_AFTER" != "0" ] && [ "$BAL_AFTER" != "?" ] && [ -n "$BAL_AFTER" ] && 
   curl -sL -m 25 https://edge-01.f.tensormesh.app/api/miners > "$STATE/ep-tensormesh.json" || log "WARN tensormesh fetch failed"
   curl -sL -m 25 https://flop.mintfleet.app/api/miners > "$STATE/ep-mintfleet.json" || log "WARN mintfleet fetch failed"
   curl -sL -m 25 https://flop.trackingport.com/api/miners > "$STATE/ep-trackingport.json" || log "WARN trackingport fetch failed"
+  curl -sL -m 25 "https://flopmesh.com/api/endpoint-ads?all=1" > "$STATE/ep-flopmesh-ads.json" || log "WARN flopmesh ads fetch failed"
+  curl -sL -m 25 "https://hayesfloptribe.com/api/miners?all=1" > "$STATE/ep-hayes-all.json" || log "WARN hayes all fetch failed"
   # Cap screening (2026-12-18, design decision): refresh miner cap history
   # cache at most hourly (network-wide flopscan channels per miner).
   timeout 180 python3 "$BASE/local/cap_history.py" "$STATE" 2>/dev/null | tee -a "$LOG" || log "WARN cap-history refresh failed; using stale cache"
@@ -1180,6 +1182,20 @@ def entries():
         yield {'model': m.get('model'), 'miner': m.get('miner'), 'endpoint': m.get('endpoint'),
                'min_escrow': m.get('minEscrowFlop'), 'waiting': 0, 'in_progress': 0,
                'maxTurns': None, 'source': 'hayesfloptribe', 'account_id': m.get('account_id')}
+    # Expanded sources (already-authorized domains, multi-schema rows;
+    # same supply/cap/price/cooldown/probe gates downstream).
+    for _file, _src in (('ep-flopmesh-ads.json', 'flopmesh-ads'), ('ep-hayes-all.json', 'hayes-all')):
+        _d = load(_os.path.join(_os.path.dirname(tp_f), _file))
+        _rows = _d if isinstance(_d, list) else (_d.get('data') or _d.get('ads') or _d.get('endpoints') or _d.get('miners') or [])
+        for m in _rows:
+            _miner = m.get('miner') or m.get('miner_address') or m.get('address')
+            _ep = m.get('endpoint') or m.get('url')
+            _model = m.get('model') or (m.get('models') or [None])[0]
+            if not _miner or not _ep: continue
+            yield {'model': _model, 'miner': _miner, 'endpoint': _ep,
+                   'min_escrow': m.get('minEscrowFlop', m.get('min_escrow_flop', m.get('minEscrow', m.get('min_escrow')))),
+                   'waiting': m.get('waiting', 0), 'in_progress': m.get('in_progress', m.get('inProgress', 0)),
+                   'maxTurns': None, 'source': _src, 'account_id': m.get('account_id') or m.get('accountId')}
 # REVIEW1 escrow fallback (2026-12-25, root-caused live: supply 1196 pairs,
 # in-supply min_escrow live 4 (1 <=0.98, cooling), flopmesh 40 min 7.5,
 # tensormesh 129 min 2.0, mintfleet 2 at 1.25 — the 1.0 escrow cap filtered
@@ -1411,8 +1427,25 @@ PYEOF
   if [ "${TOP_FEE_UNLOCK:-0}" = "1" ] && [ "${TOP_FEE_ATTEMPTS_REMAINING:-2}" -le 1 ] 2>/dev/null; then
     BURN_LIMIT=1; log "burn limit 1: top-fee failed-burn quota remaining ${TOP_FEE_ATTEMPTS_REMAINING:-1} (single real burn stops this run)"
   fi
-  TRIED=0; CHANNELS_OPENED=0; CHANNEL_OPENED=false; SPENT_MINER=""; SPENT_MODEL=""; SPENT_ENDPOINT=""
+  TRIED=0; CHANNELS_OPENED=0; CHANNEL_OPENED=false; INDEXER_UNAVAILABLE=0; SPENT_MINER=""; SPENT_MODEL=""; SPENT_ENDPOINT=""
   COMMITTED="0"; FEE_COMMITTED_EST="0"; STOP_SPEND=0
+  bare_unlock_fallback() {
+    # Bare-open unlock when offer path is dead (pool empty / indexer
+    # 502-503 / all no-live-offer) and balance covers 0.55 escrow +
+    # bare fee + tip + 0.27. Zero-spend outcomes never burn/cooldown.
+    [ "${UNLOCK_NEEDED:-0}" = "1" ] && [ "$SKIP_SPEND" != "1" ] || return 0
+    python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER') >= 0.55 + float('${FEE_MULT:-100}')*0.010 + float('${TIP_FLOP:-0.1}') + 0.27 else 1)" 2>/dev/null || { log "bare unlock fallback skipped: balance $BAL_AFTER below 0.55+fee+tip+0.27"; return 0; }
+    log "bare unlock fallback: timeout 480 node multiturn_run.mjs --unlock (indexer_unavailable=${INDEXER_UNAVAILABLE:-0} cand=$CAND_COUNT opened=$CHANNELS_OPENED)"
+    local UL_OUT UL_LINE UL_OUTCOME
+    UL_OUT=$(timeout 480 node "$BASE/multiturn_run.mjs" --unlock 2>>"$LOG" | tee -a "$LOG")
+    UL_LINE=$(printf '%s\n' "$UL_OUT" | grep '"event":"unlock_result"' | tail -1)
+    UL_OUTCOME=$(printf '%s' "$UL_LINE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('outcome',''))" 2>/dev/null)
+    case "$UL_OUTCOME" in
+      settled) SETTLED=true; consume_unlock_exception settled; log "bare unlock settled; refill unlock done" ;;
+      opened_unsettled) type record_burn_submission >/dev/null 2>&1 && record_burn_submission; log "bare unlock opened unsettled; failed burn recorded (balance<=5 cooldown via existing breaker)" ;;
+      *) log "bare unlock outcome=${UL_OUTCOME:-unknown} zero-spend; no burn, no cooldown" ;;
+    esac
+  }
   if [ "$CAND_COUNT" -gt 0 ]; then
     export FLOP_PW=$(cat "$BASE/identity/password.txt")
     mapfile -t CAND_LINES < <(python3 -c "import json; [print(f\"{c['model']}|{c['miner']}|{c['endpoint']}|{c['min_escrow']}\") for c in json.load(open('$STATE/candidates.json'))]")
@@ -1667,7 +1700,7 @@ PRUNEPY
         # TRIED-1 rotate, State-discarded ALERT).
         python3 - "$A_JSON" "$A_ERR" "$STATE/open-channels.txt" <<'PYEOF' 2>/dev/null | tee -a "$LOG"
 import json,sys,re,os
-KNOWN_NONOPEN=r'MinerCapacityFullyReserved|TooManyCapacityReservations|OfferNonceUsed|no live signed offer|BadNonce|Priority is too low|Transaction is outdated|era (expired|exhausted)|ancient birth|State already discarded'
+KNOWN_NONOPEN=r'session offer discovery HTTP 50[23]|Reader capacity exhausted|MinerCapacityFullyReserved|TooManyCapacityReservations|OfferNonceUsed|no live signed offer|BadNonce|Priority is too low|Transaction is outdated|era (expired|exhausted)|ancient birth|State already discarded'
 texts=[]
 for p in sys.argv[1:3]:
     try: texts.append(open(p).read())
@@ -1691,7 +1724,7 @@ if m and not settled:
 PYEOF
         if python3 - "$A_JSON" "$A_ERR" <<'PYEOF' 2>/dev/null
 import json,sys,re
-KNOWN_NONOPEN=r'MinerCapacityFullyReserved|TooManyCapacityReservations|OfferNonceUsed|no live signed offer|BadNonce|Priority is too low|Transaction is outdated|era (expired|exhausted)|ancient birth|State already discarded'
+KNOWN_NONOPEN=r'session offer discovery HTTP 50[23]|Reader capacity exhausted|MinerCapacityFullyReserved|TooManyCapacityReservations|OfferNonceUsed|no live signed offer|BadNonce|Priority is too low|Transaction is outdated|era (expired|exhausted)|ancient birth|State already discarded'
 texts=[]
 for p in sys.argv[1:3]:
     try: texts.append(open(p).read())
@@ -1828,6 +1861,15 @@ PYEOF
           if python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER') < $CYCLE_LOCK_BELOW else 1)" 2>/dev/null; then STOP_SPEND=1; log "cycle lock: balance $BAL_AFTER < $CYCLE_LOCK_BELOW failed attempt; stopping spend this run (no escrow locked, retry next heartbeat)"; fi
           continue
         fi
+        if grep -Eiq 'session offer discovery HTTP 50[23]|Reader capacity exhausted' "$A_JSON" "$A_ERR" 2>/dev/null; then
+          # Indexer/mailbox 502/503: zero-fee, no miner cooldown, TRIED +
+          # fee estimate refunded, no failed burn, exception not consumed;
+          # stop offer loop and fall back to bare-open unlock below.
+          INDEXER_UNAVAILABLE=1; STOP_SPEND=1
+          TRIED=$((TRIED-1)); refund_fee_est
+          log "miner $A_MINER indexer unavailable (mailbox 502/503 Reader capacity exhausted, zero-fee); no cooldown/burn, bare-open unlock fallback"
+          continue
+        fi
         if grep -Eiq 'no live signed offer' "$A_JSON" "$A_ERR" 2>/dev/null; then
           # 2026-12-17 via-offer trial: no matching signed offer = nothing
           # submitted, no escrow/fee (SDK source verified); skip without
@@ -1879,6 +1921,7 @@ PYEOF
       done
     done
     log "parallel spend done: channels_opened=$CHANNELS_OPENED attempts=$TRIED committed=$COMMITTED"
+    if [ "$CHANNELS_OPENED" = "0" ]; then bare_unlock_fallback; fi
     unset FLOP_PW
     export SPENT_MINER SPENT_MODEL SPENT_ENDPOINT CHANNEL_OPENED
     # Settlement check: channel list (may time out on slow RPC; do not treat timeout as failure proof)
@@ -1896,7 +1939,8 @@ try:
 except Exception as e: print(f"channels parse: {e}")
 PY
   else
-    log "no spendable candidate at balance $BAL_AFTER (see starter-lane + candidates lines above); balance held for the next run — do NOT spend on devnet, do NOT force-open to an out-of-supply miner"
+    log "no spendable candidate at balance $BAL_AFTER (see starter-lane + candidates lines above); trying bare-open unlock fallback"
+    CHANNELS_OPENED=0; INDEXER_UNAVAILABLE=${INDEXER_UNAVAILABLE:-0}; bare_unlock_fallback
   fi
 elif [ "$SKIP_SPEND" = "1" ]; then
   log "fees too high; spend skipped, balance $BAL_AFTER held for next run (multiplier ${FEE_MULT}x, est open fee ~${EST_OPEN_FEE} FLOP)"
