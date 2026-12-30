@@ -7,8 +7,19 @@ import {
   captureChannelRecord, isFrozenOrUnconfirmed, isBudgetOrAllowance,
   allowanceGuardDecision, timeoutExcluded, expiredUnresolvedSpends,
   rawTxOutcomeDecision, parseMtTxEraBlocks, shorterEraDecision,
-  makePatientSubmitter,
+  makePatientSubmitter, makeTrackOutcome, rawBlockTxFound,
 } from "./multiturn_helpers.mjs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+// SDK-dependent tests (real FileSpendJournal, blake2) run where
+// local/node_modules is installed (deployment); bare public-repo
+// checkout without deps skips only those, pure tests still run.
+let sdk = null, blake2AsHex = null;
+try {
+  sdk = await import("./node_modules/@flop-labs/sdk/dist/index.js");
+  ({ blake2AsHex } = await import("./node_modules/@polkadot/util-crypto/index.js"));
+} catch { console.log("SKIP sdk-dependent tests (local/node_modules absent)"); }
 
 let n = 0;
 const ok = (name, cond) => { n++; assert(cond, name); console.log(`PASS ${name}`); };
@@ -251,5 +262,82 @@ ok("zeroReceipt exemption at 1800+", !timeoutExcluded(2457, true));
   });
   const r = await f("https://m.example/session/close", { method: "POST", body: "{}", headers: { "x-flop-challenge": CH } });
   ok("session/close 503 passthrough", r.status === 503 && calls === 1);
+}
+// trackOutcome incremental cursor + transient RPC error recovery
+{
+  const scans = [];
+  let viewCalls = 0;
+  const views = [105n, 110n, 132n];
+  const track = makeTrackOutcome({
+    log: () => {}, sleep: async () => {}, pollMs: 1, maxWaitMs: 60_000,
+    finalizedView: async () => {
+      viewCalls++;
+      if (viewCalls === 2) throw new Error("rpc flap");
+      return { block: views.shift() ?? 132n };
+    },
+    finalizedOutcome: async (view, tx, accepts) => {
+      scans.push([String(tx.eraBirth), String(tx.eraPeriod)]);
+      if (view.block >= 132n) {
+        const ev = [{ section: "system", method: "ExtrinsicSuccess", data: {} }];
+        return accepts(ev) ? { phase: "finalized", blockHash: "0xb" } : { phase: "conflict" };
+      }
+      return { phase: "pending" };
+    },
+  });
+  const out = await track({ txHash: "0xabc", eraBirth: 100n, eraPeriod: 32n, signer: "a", accountNonce: 1n });
+  ok("trackOutcome rpc flap recovers + events captured", out.phase === "finalized" && out.events.length === 1);
+  ok("trackOutcome incremental cursor scans", JSON.stringify(scans) === JSON.stringify([["100", "32"], ["105", "27"], ["110", "22"]]));
+  // dead at era end via cursor reaching death
+  const track2 = makeTrackOutcome({
+    log: () => {}, sleep: async () => {}, pollMs: 1, maxWaitMs: 60_000,
+    finalizedView: async () => ({ block: 200n }),
+    finalizedOutcome: async (view, tx) => ({ phase: view.block >= tx.eraBirth + tx.eraPeriod ? "dead" : "pending" }),
+  });
+  ok("trackOutcome dead at era end", (await track2({ txHash: "0xabc", eraBirth: 100n, eraPeriod: 32n, signer: "a", accountNonce: 1n })).phase === "dead");
+}
+// rawBlockTxFound strict validation + blake2 hit on raw hex
+if (blake2AsHex) {
+  const ext = "0xdeadbeef0102";
+  const hash = blake2AsHex(ext);
+  const body = { header: { number: "123" }, extrinsics: ["0x00", ext] };
+  ok("rawBlock blake2 hex hit", rawBlockTxFound(body, 123, hash.toUpperCase().replace("0X", "0x"), (x) => blake2AsHex(x)));
+  ok("rawBlock miss", !rawBlockTxFound(body, 123, "0x" + "0".repeat(64), (x) => blake2AsHex(x)));
+  for (const [name, b] of [["null body", null], ["missing extrinsics", { header: { number: "123" } }],
+      ["height mismatch", { header: { number: "124" }, extrinsics: [] }]]) {
+    let threw = false;
+    try { rawBlockTxFound(b, 123, hash, (x) => blake2AsHex(x)); } catch { threw = true; }
+    ok(`rawBlock ${name} throws not dead`, threw);
+  }
+}
+// journal rotation: failed full-budget reserve in old dir, new dir clean
+if (sdk) {
+  const root = mkdtempSync(join(tmpdir(), "mt-journal-"));
+  const genesis = "0x" + "1".repeat(64), owner = "5Fz9f4gde5kT567Vc4Xo1XDd2NBrZwnq8Ra98AKwkLi1uBub";
+  const payersRoot = join(root, "payers");
+  const entry = (txHash) => ({
+    kind: "open", genesis, owner, signer: owner, channel: "0x" + "2".repeat(64),
+    accountNonce: "1", amount: "1000000000000000000", txHash,
+    eraBirth: "100", eraPeriod: "32",
+  });
+  try {
+    const j1 = new sdk.computeChannel.FileSpendJournal(join(root, "journal-a1"), genesis, owner, { payersRoot });
+    await j1.acquire();
+    await j1.reserve(entry("0x" + "a".repeat(64)), 1_000_000_000_000_000_000n);
+    await j1.resolve("0x" + "a".repeat(64), "failed", "open dead zero spend");
+    ok("old journal debited full budget after failed", j1.budgetDebit() === 1_000_000_000_000_000_000n);
+    let budgetBlocked = false;
+    try { await j1.reserve(entry("0x" + "b".repeat(64)), 1_000_000_000_000_000_000n); }
+    catch (e) { budgetBlocked = /budget/i.test(String(e.message || e)) || e.code === "CHANNEL_BUDGET_EXCEEDED"; }
+    ok("same journalDir second reserve budget-blocked", budgetBlocked);
+    await j1.release();
+    const j2 = new sdk.computeChannel.FileSpendJournal(join(root, "journal-a2"), genesis, owner, { payersRoot });
+    await j2.acquire();
+    let siblingsOk = true;
+    try { j2.assertSiblingsResolved(); } catch { siblingsOk = false; }
+    ok("rotated journalDir siblings resolved + debit 0", siblingsOk && j2.budgetDebit() === 0n);
+    await j2.reserve(entry("0x" + "b".repeat(64)), 1_000_000_000_000_000_000n);
+    ok("rotated journalDir reserve succeeds", j2.budgetDebit() === 1_000_000_000_000_000_000n);
+    await j2.release();
+  } finally { rmSync(root, { recursive: true, force: true }); }
 }
 console.log(`multiturn_helpers_test: ${n} PASS`);

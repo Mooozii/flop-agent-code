@@ -306,6 +306,7 @@ export function makePatientSubmitter(inner, deps = {}) {
     async prepare(...args) {
       const prepared = await inner.prepare(...args);
       const era = signedEraOf.get(prepared.txHash);
+      signedEraOf.delete(prepared.txHash);
       if (era && BigInt(era) !== BigInt(prepared.eraPeriod)) {
         // Journal + --watch must unfreeze on the era actually signed.
         prepared.eraPeriod = BigInt(era);
@@ -330,4 +331,64 @@ export function makePatientSubmitter(inner, deps = {}) {
       return prepared;
     },
   };
+}
+
+// Incremental finalized-outcome tracker for patientSubmitter.
+// deps.finalizedView() -> {block: bigint}; deps.finalizedOutcome
+// (view, txRecord, accepts) mirrors SDK finalizedTransactionOutcome
+// (scans eraBirth+1..min(view.block, eraBirth+eraPeriod)). Cursor
+// `through` advances after each pending round so blocks are scanned
+// once, not re-scanned from birth every poll. accepts() captures the
+// mapped events directly (no second getBlock/events fetch). Single
+// RPC failures log + retry until maxWaitMs, never escape as
+// ambiguous; expiry returns conflict (watch reconciles).
+export function makeTrackOutcome(deps = {}) {
+  const log = deps.log ?? (() => {});
+  const sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const now = deps.now ?? Date.now;
+  const pollMs = deps.pollMs ?? 5000;
+  const maxWaitMs = deps.maxWaitMs ?? 300_000;
+  return async (prepared) => {
+    const birth = BigInt(prepared.eraBirth);
+    const death = birth + BigInt(prepared.eraPeriod);
+    let through = birth;
+    let capturedEvents = null;
+    const deadline = now() + maxWaitMs;
+    for (;;) {
+      try {
+        const view = await deps.finalizedView();
+        const last = view.block < death ? view.block : death;
+        if (last > through || view.block >= death) {
+          const outcome = await deps.finalizedOutcome(view, {
+            txHash: prepared.txHash, eraBirth: through,
+            eraPeriod: death - through, signer: prepared.signer,
+            accountNonce: prepared.accountNonce,
+          }, (events) => {
+            const ok = events.some((e) => e.section === "system" && e.method === "ExtrinsicSuccess");
+            if (ok) capturedEvents = events;
+            return ok;
+          });
+          if (outcome.phase === "finalized") return { ...outcome, events: capturedEvents ?? [] };
+          if (outcome.phase !== "pending") return outcome;
+          through = last;
+        }
+      } catch (e) {
+        log({ event: "patient_track_rpc_error", txHash: prepared.txHash, error: String(e?.message || e).slice(0, 200) });
+      }
+      if (now() >= deadline) return { phase: "conflict" };
+      await sleep(pollMs);
+    }
+  };
+}
+// Raw-block tx presence: body is getBlock.raw JSON
+// {header:{number}, extrinsics:["0x.."]}. Strict validation — a
+// pruned/null/mismatched body throws, never silently reads as
+// not-found (which would misjudge a landed tx dead).
+export function rawBlockTxFound(body, height, txHash, hashHex) {
+  if (!body || !Array.isArray(body.extrinsics)
+      || BigInt(body.header?.number ?? -1) !== BigInt(height)) {
+    throw new Error(`raw block at ${height} missing/mismatched (pruned node?); refusing to judge tx outcome`);
+  }
+  const want = String(txHash).toLowerCase();
+  return body.extrinsics.some((x) => hashHex(x).toLowerCase() === want);
 }

@@ -40,7 +40,6 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync, ope
 import { spawn } from "node:child_process";
 import { Keyring } from "./local/node_modules/@polkadot/keyring/index.js";
 import { cryptoWaitReady, blake2AsHex } from "./local/node_modules/@polkadot/util-crypto/index.js";
-import { FinalizedTransactionError } from "./local/node_modules/@flop-labs/sdk/dist/watch-transaction.js";
 import * as sdk from "./local/node_modules/@flop-labs/sdk/dist/index.js";
 import { withTxLock } from "./local/tx_lock.mjs";
 import { connectSdkClient } from "./local/rpc_failover.mjs";
@@ -50,6 +49,7 @@ import {
   captureChannelRecord, isFrozenOrUnconfirmed, isBudgetOrAllowance,
   allowanceGuardDecision, expiredUnresolvedSpends, rawTxOutcomeDecision,
   parseMtTxEraBlocks, shorterEraDecision, makePatientSubmitter,
+  makeTrackOutcome, rawBlockTxFound,
 } from "./local/multiturn_helpers.mjs";
 
 const cc = sdk.computeChannel;
@@ -169,7 +169,11 @@ function tippedApi(api, multX) {
           const optsIdx = args.findIndex((a) => a && typeof a === "object" && !a.address && !a.publicKey);
           if (optsIdx >= 0) { if (args[optsIdx].tip === undefined) args[optsIdx] = { ...args[optsIdx], tip }; }
           else args.push({ tip });
-          const opts = args[optsIdx >= 0 ? optsIdx : args.length - 1];
+          // Shallow-copy opts before touching era: never mutate the
+          // caller's options object.
+          const oi = optsIdx >= 0 ? optsIdx : args.length - 1;
+          args[oi] = { ...args[oi] };
+          const opts = args[oi];
           let shortened = null;
           try {
             const era = opts?.era;
@@ -246,30 +250,14 @@ function tippedApi(api, multX) {
 function patientSubmitter(inner, api) {
   return makePatientSubmitter(inner, {
     signedEraOf, log,
-    trackOutcome: async (prepared) => {
-      const death = BigInt(prepared.eraBirth) + BigInt(prepared.eraPeriod);
-      for (let i = 0; i < 240; i++) {
-        const view = await cc.finalizedView(api);
-        const outcome = await cc.finalizedTransactionOutcome(api, view, {
-          txHash: prepared.txHash, eraBirth: prepared.eraBirth,
-          eraPeriod: prepared.eraPeriod, signer: prepared.signer,
-          accountNonce: prepared.accountNonce,
-        }, (events) => events.some((e) => e.section === "system" && e.method === "ExtrinsicSuccess"));
-        if (outcome.phase === "finalized") {
-          const block = (await api.rpc.chain.getBlock(outcome.blockHash)).block;
-          const index = block.extrinsics.findIndex((x) => x.hash.toHex() === prepared.txHash);
-          const events = index >= 0 ? await cc.finalizedExtrinsicEvents(api, outcome.blockHash, index) : [];
-          return { ...outcome, events };
-        }
-        if (outcome.phase !== "pending") return outcome;
-        if (view.block > death + 64n) return { phase: "conflict" };
-        await new Promise((r) => setTimeout(r, 5000));
-      }
-      return { phase: "conflict" };
-    },
-    makeFailedError: (prepared, outcome) => new FinalizedTransactionError(
+    trackOutcome: makeTrackOutcome({
+      log,
+      finalizedView: () => cc.finalizedView(api),
+      finalizedOutcome: (view, tx, accepts) => cc.finalizedTransactionOutcome(api, view, tx, accepts),
+    }),
+    makeFailedError: (prepared, outcome) => new sdk.FinalizedTransactionError(
       `open transaction finalized failed in ${outcome.blockHash}`, prepared.txHash, outcome.blockHash, prepared.signer, null),
-    makeDeadError: (prepared) => Object.assign(new FinalizedTransactionError(
+    makeDeadError: (prepared) => Object.assign(new sdk.FinalizedTransactionError(
       "open transaction dead: era expired unincluded (zero spend, channel never opened)",
       prepared.txHash, null, prepared.signer, null), { code: "OPEN_TX_DEAD", zeroSpend: true }),
   });
@@ -579,11 +567,13 @@ async function session(id) {
     const corpus = nextCorpus();
     rec.corpus = corpus.title; save();
     let lastErr = null;
+    let curMultX = f.multX;
     const openGuard = createOpenGuard(); // one session, never a 2nd channel
     // pre-open skips (catalog/escrow-window) are zero-burn, up to 6 candidates
     for (let attempt = 1; attempt <= Math.min(6, candidates.length); attempt++) {
       if (attempt > 1) {
         const f2 = await chainFacts(api, pair.address);
+        curMultX = f2.multX;
         setTipEnv(f2.multX);
         if (f2.multX > FEE_GATE_X || f2.balance < MIN_BALANCE || !reserveOk(f2)) { lastErr = new Error("gate recheck failed before attempt " + attempt); break; }
       }
@@ -627,7 +617,7 @@ async function session(id) {
           if (record.turns > (rec.turnsDone || 0)) { rec.turnsDone = record.turns; save(); }
           return origCommitTurn(record, requestId, result);
         };
-        const tapi = tippedApi(api, f.multX);
+        const tapi = tippedApi(api, curMultX);
         const submitter = patientSubmitter(new cc.FlopChainSubmitter(tapi, client.signer, true), api);
         const worst = (envelope) => cc.worstCaseTurnGn(model.price, model.contextLength, envelope);
         const escrowPlan = await escrowWindowPlan(api, miner, candidates[attempt - 1].cap);
@@ -775,9 +765,18 @@ async function session(id) {
           // the captured id, release journal + open slot, and let
           // the next candidate try (attempt>1 gates recheck first).
           log({ event: "open_tx_dead_zero_spend", id, attempt, miner, channelId: rec.channelId });
-          rec.channelId = null; rec.endBlock = null; save();
+          rec.channelId = null; rec.endBlock = null;
           openGuard.markDeadOpen();
           if (journal) await journal.release().catch(() => {});
+          // Rotate journalDir: reserve already debited the full
+          // budget in the old journal and resolve(failed) without
+          // walletEvidence never refunds debited, so reusing it
+          // makes every later attempt CHANNEL_BUDGET_EXCEEDED.
+          // Old entry is resolved failed (no unresolved spend), so
+          // the new journal's assertSiblingsResolved passes.
+          rec.journalDir = `${MT}/journal-${id}-a${attempt + 1}`;
+          save();
+          log({ event: "journal_rotated_after_dead_open", id, attempt, journalDir: rec.journalDir });
           continue;
         }
         if (rec.channelId && rec.turnsDone < 2) {
@@ -989,23 +988,20 @@ async function rawTxOutcome(api, journal, entry) {
   const birth = Number(entry.eraBirth), period = Number(entry.eraPeriod);
   if (!Number.isFinite(birth) || !Number.isFinite(period) || period <= 0 || period > 4096) return "unknown";
   let found = false;
-  for (let start = birth; start <= birth + period && !found; start += 8) {
+  for (let start = birth + 1; start <= birth + period && !found; start += 8) {
     const heights = [];
     for (let h = start; h <= Math.min(start + 7, birth + period); h++) heights.push(h);
-    // Raw block bytes + local decode: getBlock(hash) decodes against
-    // node state and still throws State already discarded on pruned
-    // nodes; getBlock.raw never touches state. Tx hash is
-    // blake2AsHex of the extrinsic bytes.
-    const blocks = await Promise.all(heights.map(async (h) => {
+    // getBlock.raw returns raw JSON {block:{header,extrinsics:[hex]}}
+    // without touching state (getBlock(hash) decode throws State
+    // already discarded on pruned nodes; decode on a null/pruned
+    // body would silently read empty and misjudge dead). Strict
+    // body validation in rawBlockTxFound throws instead.
+    const bodies = await Promise.all(heights.map(async (h) => {
       const hash = await api.rpc.chain.getBlockHash(h);
-      const raw = await api.rpc.chain.getBlock.raw(hash);
-      return api.registry.createType("SignedBlock", raw).block;
+      return { h, body: (await api.rpc.chain.getBlock.raw(hash))?.block };
     }));
-    for (const block of blocks) {
-      for (const tx of block.extrinsics) {
-        if (blake2AsHex(tx.toU8a()) === entry.txHash) { found = true; break; }
-      }
-      if (found) break;
+    for (const { h, body } of bodies) {
+      if (rawBlockTxFound(body, h, entry.txHash, (x) => blake2AsHex(x))) { found = true; break; }
     }
   }
   let channelExists = false;
