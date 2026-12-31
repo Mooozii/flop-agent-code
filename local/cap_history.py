@@ -90,7 +90,9 @@ for _file, _url in (('ep-flopmesh-ads.json', 'https://flopmesh.com/api/endpoint-
         for m in rows:
             miner = m.get('miner') or m.get('miner_address') or m.get('address')
             ep = m.get('endpoint') or m.get('url')
-            if miner: miners.add(miner)
+            me = m.get('minEscrowFlop', m.get('min_escrow_flop', m.get('minEscrow', m.get('min_escrow'))))
+            if miner and ((isinstance(me, (int, float)) and me <= 2.02) or m.get('model') == 'qwen/qwen3-14b'):
+                miners.add(miner)
             if miner and ep: endpoint_of.setdefault(miner, ep)
         print(f"{_file} source: {len(rows)} rows")
     except Exception as e:

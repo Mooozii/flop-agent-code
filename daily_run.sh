@@ -1429,30 +1429,9 @@ PYEOF
   fi
   TRIED=0; CHANNELS_OPENED=0; CHANNEL_OPENED=false; INDEXER_UNAVAILABLE=0; SPENT_MINER=""; SPENT_MODEL=""; SPENT_ENDPOINT=""
   COMMITTED="0"; FEE_COMMITTED_EST="0"; STOP_SPEND=0
-  bare_unlock_fallback() {
-    # Bare-open unlock when offer path is dead (pool empty / indexer
-    # 502-503 / all no-live-offer) and balance covers 0.55 escrow +
-    # bare fee + tip + 0.27. Zero-spend outcomes never burn/cooldown.
-    [ "${UNLOCK_NEEDED:-0}" = "1" ] && [ "$SKIP_SPEND" != "1" ] || return 0
-    python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER') >= 0.55 + float('${FEE_MULT:-100}')*0.010 + float('${TIP_FLOP:-0.1}') + 0.27 else 1)" 2>/dev/null || { log "bare unlock fallback skipped: balance $BAL_AFTER below 0.55+fee+tip+0.27"; return 0; }
-    log "bare unlock fallback: timeout 480 node multiturn_run.mjs --unlock (indexer_unavailable=${INDEXER_UNAVAILABLE:-0} cand=$CAND_COUNT opened=$CHANNELS_OPENED)"
-    local UL_OUT UL_LINE UL_OUTCOME
-    UL_OUT=$(timeout 480 node "$BASE/multiturn_run.mjs" --unlock 2>>"$LOG" | tee -a "$LOG")
-    UL_LINE=$(printf '%s\n' "$UL_OUT" | grep '"event":"unlock_result"' | tail -1)
-    UL_OUTCOME=$(printf '%s' "$UL_LINE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('outcome',''))" 2>/dev/null)
-    case "$UL_OUTCOME" in
-      settled) SETTLED=true; consume_unlock_exception settled; log "bare unlock settled; refill unlock done" ;;
-      opened_unsettled) type record_burn_submission >/dev/null 2>&1 && record_burn_submission; log "bare unlock opened unsettled; failed burn recorded (balance<=5 cooldown via existing breaker)" ;;
-      *) log "bare unlock outcome=${UL_OUTCOME:-unknown} zero-spend; no burn, no cooldown" ;;
-    esac
-  }
-  if [ "$CAND_COUNT" -gt 0 ]; then
-    export FLOP_PW=$(cat "$BASE/identity/password.txt")
-    mapfile -t CAND_LINES < <(python3 -c "import json; [print(f\"{c['model']}|{c['miner']}|{c['endpoint']}|{c['min_escrow']}\") for c in json.load(open('$STATE/candidates.json'))]")
-    CAND_IDX=0
-    record_burn_submission() { # supplement: FAILED burn only (capacity/OfferNonceUsed/opened-unsettled); settled unlock never calls this
-      [ "${TOP_FEE_UNLOCK:-0}" = "1" ] || return 0
-      python3 - "$STATE/top-fee-unlock.json" <<'PYEOF' 2>/dev/null || log "WARN failed burn record failed"
+  record_burn_submission() { # supplement: FAILED burn only (capacity/OfferNonceUsed/opened-unsettled); settled unlock never calls this
+    [ "${TOP_FEE_UNLOCK:-0}" = "1" ] || return 0
+    python3 - "$STATE/top-fee-unlock.json" <<'PYEOF' 2>/dev/null || log "WARN failed burn record failed"
 import json,sys,time,os
 path=sys.argv[1]; now=int(time.time())
 try: d=json.load(open(path))
@@ -1464,31 +1443,91 @@ if now-cycle_start>=86400: cycle=1; cycle_start=now
 d={'high_since':d.get('high_since'),'failed_burns':failed,'cycle_failed_burns':cycle,'cycle_started_at':cycle_start}
 tmp=path+'.tmp'; json.dump(d,open(tmp,'w')); os.replace(tmp,path)
 PYEOF
-    }
-    consume_unlock_exception() { # AUDIT7 P1-3: one-time override consumed only on a real attempt result
-      if [ "${UNLOCK_EXCEPTION:-0}" = "1" ]; then
-        rm -f "$STATE/unlock-exception-once"; UNLOCK_EXCEPTION=0
-        log "UNLOCK EXCEPTION consumed on attempt result ($1); override file removed"
+  }
+  consume_unlock_exception() { # AUDIT7 P1-3: one-time override consumed only on a real attempt result
+    if [ "${UNLOCK_EXCEPTION:-0}" = "1" ]; then
+      rm -f "$STATE/unlock-exception-once"; UNLOCK_EXCEPTION=0
+      log "UNLOCK EXCEPTION consumed on attempt result ($1); override file removed"
+    fi
+  }
+  refund_fee_est() { # REVIEW1 P0-2: zero-fee rejection — release this attempt's pre-counted fee estimate
+    FEE_COMMITTED_EST=$(python3 -c "print(f\"{max(0.0,float('$FEE_COMMITTED_EST')-float('$EST_OPEN_FEE')-float('$TIP_FLOP')-0.02):.4f}\")")
+  }
+  burn_breaker() { # $1=kind; capacity/OfferNonceUsed on-chain burn
+    BURN_COUNT=$((BURN_COUNT+1)); record_burn_submission
+    log "BURN BREAKER: $1 burn $BURN_COUNT/$BURN_LIMIT this run (balance $BAL_AFTER)"
+    if [ "$BURN_COUNT" -ge "$BURN_LIMIT" ]; then
+      STOP_SPEND=1
+      if [ "${LOW_BAL_BURN:-0}" = "1" ]; then
+        python3 -c "import json,time; json.dump({'until':time.time()+5400,'reason':'low-balance burn'},open('$STATE/unlock-burn-cooldown.json','w'))" 2>/dev/null
+        log "BURN BREAKER: balance <=5.0 single burn; stopping + 90min cooldown (or switch operator manually)"
+      elif [ "$BURN_LIMIT" = "1" ]; then
+        log "BURN BREAKER: last failed-burn quota slot burned; stopping spend this run (no 90min cooldown: grant landing must re-arm immediately)"
+      else
+        log "BURN BREAKER: 2 burns; stopping spend this run"
       fi
-    }
-    refund_fee_est() { # REVIEW1 P0-2: zero-fee rejection — release this attempt's pre-counted fee estimate
-      FEE_COMMITTED_EST=$(python3 -c "print(f\"{max(0.0,float('$FEE_COMMITTED_EST')-float('$EST_OPEN_FEE')-float('$TIP_FLOP')-0.02):.4f}\")")
-    }
-    burn_breaker() { # $1=kind; capacity/OfferNonceUsed on-chain burn
-      BURN_COUNT=$((BURN_COUNT+1)); record_burn_submission
-      log "BURN BREAKER: $1 burn $BURN_COUNT/$BURN_LIMIT this run (balance $BAL_AFTER)"
-      if [ "$BURN_COUNT" -ge "$BURN_LIMIT" ]; then
-        STOP_SPEND=1
-        if [ "${LOW_BAL_BURN:-0}" = "1" ]; then
-          python3 -c "import json,time; json.dump({'until':time.time()+5400,'reason':'low-balance burn'},open('$STATE/unlock-burn-cooldown.json','w'))" 2>/dev/null
-          log "BURN BREAKER: balance <=5.0 single burn; stopping + 90min cooldown (or switch operator manually)"
-        elif [ "$BURN_LIMIT" = "1" ]; then
-          log "BURN BREAKER: last failed-burn quota slot burned; stopping spend this run (no 90min cooldown: grant landing must re-arm immediately)"
+    fi
+  }
+  NO_BARE_FALLBACK=0
+  bare_unlock_fallback() {
+    [ "${UNLOCK_NEEDED:-0}" = "1" ] && [ "$SKIP_SPEND" != "1" ] || return 0
+    if (( $(date +%s) - RUN_START > 2100 )); then log "bare unlock fallback skipped: run budget >2100s"; return 0; fi
+    python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER') >= 0.55 + float('${FEE_MULT:-100}')*0.010 + float('${TIP_FLOP:-0.1}') + 0.27 else 1)" 2>/dev/null || { log "bare unlock fallback skipped: balance $BAL_AFTER below 0.55+fee+tip+0.27"; return 0; }
+    log "bare unlock fallback: timeout 960 node multiturn_run.mjs --unlock (indexer_unavailable=${INDEXER_UNAVAILABLE:-0} cand=$CAND_COUNT opened=$CHANNELS_OPENED)"
+    timeout -k 20 960 node "$BASE/multiturn_run.mjs" --unlock > "$STATE/unlock-last.log" 2>&1
+    local UL_RC=$?
+    cat "$STATE/unlock-last.log" >> "$LOG"
+    local UL_LINE UL_OUTCOME UL_MINER UL_CHANNEL
+    UL_LINE=$(grep '"event":"unlock_result"' "$STATE/unlock-last.log" | tail -1)
+    UL_OUTCOME=$(printf '%s' "$UL_LINE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('outcome',''))" 2>/dev/null)
+    UL_MINER=$(printf '%s' "$UL_LINE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('miner',''))" 2>/dev/null)
+    UL_CHANNEL=$(printf '%s' "$UL_LINE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('channelId',''))" 2>/dev/null)
+    if [ "$UL_RC" = "124" ] || [ "$UL_RC" = "137" ] || [ "$UL_RC" = "143" ] || [ -z "$UL_OUTCOME" ]; then
+      local UL_BAL_NOW; UL_BAL_NOW=$(read_balance)
+      if [ -z "$UL_BAL_NOW" ] || python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER')-float('$UL_BAL_NOW') >= 0.5 else 1)" 2>/dev/null; then
+        local REC_ADDED
+        REC_ADDED=$(timeout 180 node "$BASE/local/settled_reconcile.mjs" 20 0.425 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('added',0))" 2>/dev/null || echo 0)
+        if python3 -c "import sys; sys.exit(0 if float('${REC_ADDED:-0}') > 0 else 1)" 2>/dev/null; then
+          SETTLED=true; consume_unlock_exception settled; log "bare unlock timeout-killed but settled_reconcile added=$REC_ADDED; settled"
         else
-          log "BURN BREAKER: 2 burns; stopping spend this run"
+          CHANNEL_OPENED=true; SPENT_MINER="$UL_MINER"; SPENT_MODEL="qwen/qwen3-14b"; export SPENT_MINER SPENT_MODEL SPENT_ENDPOINT CHANNEL_OPENED
+          consume_unlock_exception bare-unlock-timeout-burn; burn_breaker bare-unlock-timeout
+          timeout 180 node "$BASE/local/channel_discover.mjs" 600 >> "$LOG" 2>&1 || true
+          if python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER') < 10 else 1)" 2>/dev/null; then
+            python3 -c "import json,time; json.dump({'failedAt':int(time.time()),'miner':'$UL_MINER'},open('$STATE/failed-wait-refund.json','w'))" 2>/dev/null
+          fi
+          log "bare unlock timeout-killed rc=$UL_RC balance drop>=0.5/unreadable; opened-unsettled burn recorded"
         fi
+      else
+        log "bare unlock timeout-killed rc=$UL_RC no-charge (balance $BAL_AFTER now $UL_BAL_NOW drop<0.5); no burn/cooldown, next heartbeat reconciles"
       fi
-    }
+      return 0
+    fi
+    case "$UL_OUTCOME" in
+      settled)
+        SETTLED=true; CHANNEL_OPENED=true; SPENT_MINER="$UL_MINER"; SPENT_MODEL="qwen/qwen3-14b"
+        export SPENT_MINER SPENT_MODEL SPENT_ENDPOINT CHANNEL_OPENED
+        [ -n "$UL_MINER" ] && miner_cooldown_record "$UL_MINER" ok
+        consume_unlock_exception settled; log "bare unlock settled; refill unlock done" ;;
+      opened_unsettled)
+        CHANNEL_OPENED=true; SPENT_MINER="$UL_MINER"; SPENT_MODEL="qwen/qwen3-14b"
+        export SPENT_MINER SPENT_MODEL SPENT_ENDPOINT CHANNEL_OPENED
+        consume_unlock_exception bare-unlock-opened-unsettled
+        [ -n "$UL_MINER" ] && miner_cooldown_record "$UL_MINER" fail
+        burn_breaker bare-unlock-opened-unsettled
+        if python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER') < $CYCLE_LOCK_BELOW else 1)" 2>/dev/null; then
+          python3 -c "import json,time; json.dump({'failedAt':int(time.time()),'miner':'$UL_MINER'},open('$STATE/failed-wait-refund.json','w'))" 2>/dev/null
+        fi
+        log "bare unlock opened unsettled; burn breaker + cooldown recorded" ;;
+      skipped|preopen_failed|closed_unconfirmed)
+        log "bare unlock outcome=$UL_OUTCOME zero-spend/pending-reconcile; no burn, no cooldown" ;;
+      *) log "bare unlock outcome=${UL_OUTCOME:-unknown} unrecognized; no burn assumed, check unlock-last.log" ;;
+    esac
+  }
+  if [ "$CAND_COUNT" -gt 0 ]; then
+    export FLOP_PW=$(cat "$BASE/identity/password.txt")
+    mapfile -t CAND_LINES < <(python3 -c "import json; [print(f\"{c['model']}|{c['miner']}|{c['endpoint']}|{c['min_escrow']}\") for c in json.load(open('$STATE/candidates.json'))]")
+    CAND_IDX=0
     # One session attempt; writes only its own files. Args: idx model miner endpoint escrow
     # Supp4: multi-topic research prompt pool, rotate per attempt (state
     # index) — never repeat one fixed prompt daily (manufactured activity).
@@ -1544,6 +1583,7 @@ print(n % ${#UNLOCK_TOPICS[@]})" 2>/dev/null || echo 0)
       while [ "${#BATCH_PIDS[@]}" -lt "$PARALLEL" ] && [ $((CHANNELS_OPENED + ${#BATCH_PIDS[@]})) -lt "$TARGET_CHANNELS" ] && [ "$TRIED" -lt "$MAX_ATTEMPTS" ] && [ "$CAND_IDX" -lt "${#CAND_LINES[@]}" ] && [ "$STOP_SPEND" = "0" ]; do
         ELAPSED=$(( $(date +%s) - RUN_START ))
         if [ "$ELAPSED" -gt 2100 ]; then
+          NO_BARE_FALLBACK=1
           log "run time budget: ${ELAPSED}s elapsed (>35min); not starting new session attempts, next heartbeat continues"
           STOP_SPEND=1; break
         fi
@@ -1666,6 +1706,7 @@ if ids and os.path.exists(out):
 PRUNEPY
               COMMITTED=$(python3 -c "print(f\"{max(0.0,float('$COMMITTED')-float('$A_ESCROW')):.4f}\")")
               consume_unlock_exception timeout-killed-no-charge
+              NO_BARE_FALLBACK=1
               log "miner $A_MINER session timeout-killed rc=$SESS_RC, no settled evidence, balance not charged (pre-open $BAL_AFTER now $TIMEOUT_BAL_NOW drop<0.5); no failed burn, no cooldown, STOP_SPEND=1 wait reconcile next heartbeat (never no-channel substitute)"
               STOP_SPEND=1
             else
@@ -1674,6 +1715,7 @@ PRUNEPY
               miner_cooldown_record "$A_MINER" fail
               CHANNELS_OPENED=$((CHANNELS_OPENED+1)); CHANNEL_OPENED=true
               SPENT_MINER="$A_MINER"; SPENT_MODEL="$A_MODEL"; SPENT_ENDPOINT="$A_ENDPOINT"
+              NO_BARE_FALLBACK=1
               log "miner $A_MINER session timeout-killed rc=$SESS_RC, no settled evidence, balance drop>=0.5 or unreadable (pre-open $BAL_AFTER now ${TIMEOUT_BAL_NOW:-?}); opened-unsettled failed-burn recorded, STOP_SPEND=1, running channel_discover (flopscan primary, RPC 600 fallback) to track escrow (never no-channel substitute)"
               DISCOVER_OUT=$(timeout 180 node "$BASE/local/channel_discover.mjs" 600 2>/dev/null); DISCOVER_RC=$?
               echo "$DISCOVER_OUT" | tee -a "$LOG"
@@ -1819,6 +1861,7 @@ if ids and os.path.exists(out):
     open(out,'w').write(''.join(k+'\n' for k in keep))
 PYEOF
             consume_unlock_exception outcome-unknown-no-charge
+            NO_BARE_FALLBACK=1
             log "miner $A_MINER outcome unknown unsettled but balance not charged (pre-open $BAL_AFTER now $OUTCOME_BAL_NOW drop<0.5); no failed burn, no cooldown, STOP_SPEND this run, next heartbeat reconciles"
             STOP_SPEND=1
           else
@@ -1837,11 +1880,13 @@ PYEOF
         # No channel: release the committed escrow reservation.
         COMMITTED=$(python3 -c "print(f\"{max(0.0,float('$COMMITTED')-float('$A_ESCROW')):.4f}\")")
         if grep -Eiq 'chain fee multiplier|fee multiplier[^"]*exceed|exceeds ceiling|elevated_chain_fees|fee ceiling' "$A_JSON" "$A_ERR" 2>/dev/null; then
+          NO_BARE_FALLBACK=1
           log "miner $A_MINER session refused on chain fees (no channel opened, zero-fee); not a failure, no cooldown, stopping spend this run until fees fall"
           TRIED=$((TRIED-1)); refund_fee_est; STOP_SPEND=1; continue
         fi
         if grep -Eq 'MinerCapacityFullyReserved|TooManyCapacityReservations' "$A_JSON" "$A_ERR" 2>/dev/null; then
           miner_cooldown_record "$A_MINER" capacity
+          NO_BARE_FALLBACK=1
           log "miner $A_MINER capacity full (no channel opened, open fee burned); cooled 1h, replacement candidate next batch"
           consume_unlock_exception capacity-burn
           burn_breaker capacity  # supp4: capacity counts in burn breaker + 24h failed cap, NOT miner consecutive-failure cooldown (1h capacity cooldown only); no duplicate bal<10 stop
@@ -1854,6 +1899,7 @@ PYEOF
           # offer), no channel opened; was mislogged as miner failure with
           # 2-12h cooldown x6. Not a miner fault: no cooldown, attempt
           # refunded, next candidate. Open fee may still burn.
+          NO_BARE_FALLBACK=1
           log "miner $A_MINER OfferNonceUsed (stale offer, no channel); not a failure, no cooldown, replacement candidate next batch"
           consume_unlock_exception OfferNonceUsed-burn
           burn_breaker OfferNonceUsed
@@ -1905,8 +1951,10 @@ PYEOF
           # scan all 40). Both: no cooldown, no failed burn, STOP this run;
           # next heartbeat reconciles balance/channel_discover.
           if grep -Eiq 'State already discarded' "$A_JSON" "$A_ERR" 2>/dev/null; then
+            NO_BARE_FALLBACK=1
             log "ALERT miner $A_MINER State already discarded (SDK spend journal frozen); no cooldown, no failed burn, STOP_SPEND this run — journal cleanup / backup RPC may be needed, do NOT scan candidates"
           else
+            NO_BARE_FALLBACK=1
             log "miner $A_MINER timeout waiting for inclusion (extrinsic may still land within era 256); no cooldown, no failed burn, STOP_SPEND this run, next heartbeat reconciles"
           fi
           consume_unlock_exception inclusion-fate-stop
@@ -1915,13 +1963,14 @@ PYEOF
         fi
         consume_unlock_exception failed-attempt
         miner_cooldown_record "$A_MINER" fail
+        NO_BARE_FALLBACK=1
         log "no channel opened with miner $A_MINER (rejected / no offer / unreachable); replacement candidate next batch"
         if [ "${RESCUE_MODE:-0}" = "1" ]; then STOP_SPEND=1; log "rescue attempt failed; stopping, wait for refund / lower fee (no retry chain)"; fi
         if python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER') < $CYCLE_LOCK_BELOW else 1)" 2>/dev/null; then STOP_SPEND=1; log "cycle lock: balance $BAL_AFTER < $CYCLE_LOCK_BELOW failed spend; stopping this run, wait refund/next heartbeat (no retry chain)"; fi
       done
     done
     log "parallel spend done: channels_opened=$CHANNELS_OPENED attempts=$TRIED committed=$COMMITTED"
-    if [ "$CHANNELS_OPENED" = "0" ]; then bare_unlock_fallback; fi
+    if [ "$CHANNELS_OPENED" = "0" ] && [ "$BURN_COUNT" -eq 0 ] && [ "$NO_BARE_FALLBACK" = "0" ]; then bare_unlock_fallback; fi
     unset FLOP_PW
     export SPENT_MINER SPENT_MODEL SPENT_ENDPOINT CHANNEL_OPENED
     # Settlement check: channel list (may time out on slow RPC; do not treat timeout as failure proof)

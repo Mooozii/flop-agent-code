@@ -641,5 +641,6 @@ py_rc=$?
 node local/multiturn_helpers_test.mjs
 helpers_rc=$?
 node local/multiturn_minerfetch_http_test.mjs
+node local/unlock_journal_sdk_test.mjs
 http_rc=$?
 [ $py_rc -eq 0 ] && [ $helpers_rc -eq 0 ] && [ $http_rc -eq 0 ]

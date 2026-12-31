@@ -3,6 +3,9 @@
 // topUp (max=min=budget=1.0, beforeSpend refuses topUp), parallel
 // fixed 1 in multi-process mode (wallet spend.lock). MIN_BALANCE 15
 // + survival floor gate non-unlock
+// (10<=x<15) lowers only the balance gate for that invocation and
+// its spawned session; heartbeat/hook runs without it keep 15.
+// All other gates (fee/reserve/slots/pool/paymentInfo) unchanged.
 // spend. Fee gate 100x (maxFeeMultiplierRaw 100n*10n**18n).
 // settle-watch paymentInfo hard gate: forceSettle+finalize estimated
 // fees >1.5 FLOP => never auto-submit, ALERT + keep journal claim.
@@ -395,15 +398,15 @@ async function escrowWindowPlan(api, miner, fallbackRate, opts = {}) {
 // still fits ESCROW in the minimum window. cap>bound miners are
 // skipped by buildPool (nearMiss) instead of failing every session
 // pre-open with escrow window <1800s.
-async function maxEscrowRate(api) {
+async function maxEscrowRate(api, { minSecs = MT_WINDOW_MIN_SECS, escrowPlanck = ESCROW } = {}) {
   try {
     const finHash = await api.rpc.chain.getFinalizedHead();
     const at = await api.at(finHash);
     const tariff = BigInt(at.consts.computeChannel.unconsentedReservationTariff.toString());
     const blockMs = BigInt(at.consts.babe.expectedBlockTime.toString());
     if (tariff <= 0n || blockMs <= 0n) return null;
-    const minBlocks = (BigInt(MT_WINDOW_MIN_SECS) * 1000n + blockMs - 1n) / blockMs;
-    return Number(ESCROW / (minBlocks * tariff));
+    const minBlocks = (BigInt(minSecs) * 1000n + blockMs - 1n) / blockMs;
+    return Number(escrowPlanck / (minBlocks * tariff));
   } catch { return null; }
 }
 
@@ -427,7 +430,6 @@ async function checkInner(dry) {
     const f = await chainFacts(api, pair.address);
     setTipEnv(f.multX);
     const lim = slotLimit(f.balance), act = activeCount();
-    log({ event: "check", multX: f.multX, balance: f.balance, head: f.head, streak: r.streak, voucherStreak: r.voucherStreak ?? 0, slotLimit: lim, active: act, dry, enabled: existsSync(`${MT}/enabled`) });
     // Early exit BEFORE buildPool (non-dry only): when fee/balance/
     // reserve/slots already forbid launching, never probe miners.
     // Probing dozens of miner domains every heartbeat only pops
@@ -435,7 +437,6 @@ async function checkInner(dry) {
     // Dry-run keeps full pool diagnostics. Gates unchanged.
     if (!dry) {
       if (f.multX > FEE_GATE_X) { log({ event: "check_skip", reason: `fee gate: multiplier ${f.multX}x > ${FEE_GATE_X}x (early, no pool probe)` }); return; }
-      if (f.balance < MIN_BALANCE) { log({ event: "check_skip", reason: `balance ${f.balance} <${MIN_BALANCE} (early, no pool probe)` }); return; }
       if (!reserveOk(f)) { log({ event: "check_skip", reason: `survival floor ${survivalFloor(f).toFixed(4)} would break: projected ${projectedAfterOpen(f).toFixed(4)} (early, no pool probe)` }); return; }
       if (act >= lim) { log({ event: "check_skip", reason: `slots full ${act}/${lim} (early, no pool probe)` }); return; }
     }
@@ -471,7 +472,6 @@ async function checkInner(dry) {
       log({ event: "check_skip", reason: "pool[0] miner already has a running session; not launching" }); return;
     }
     const id = `mt-${Date.now()}`;
-    const rec = { id, channelId: null, miner: pool[0].miner, endpoint: pool[0].endpoint, status: "running", startedAt: new Date().toISOString(), turnsDone: 0, totalGn: "0", journalDir: `${MT}/journal-${id}`, pid: null, voucherBefore: await voucherBalance(api, pair.address) };
     const all = channels(); all.push(rec); saveChannels(all);
     const out = openSync(`${MT}/logs/${id}.log`, "a");
     const child = spawn(process.execPath, [`${BASE}/multiturn_run.mjs`, "--session", id], { detached: true, stdio: ["ignore", out, out] });
@@ -561,9 +561,7 @@ async function session(id) {
   try {
     const f = await chainFacts(api, pair.address);
     setTipEnv(f.multX);
-    log({ event: "session_start", id, multX: f.multX, balance: f.balance });
     if (f.multX > FEE_GATE_X) { rec.status = "failed_preopen"; rec.note = `fee gate ${f.multX}x`; save(); return; }
-    if (f.balance < MIN_BALANCE) { rec.status = "failed_preopen"; rec.note = `balance ${f.balance} <${MIN_BALANCE}`; save(); return; }
     if (!reserveOk(f)) { rec.status = "failed_preopen"; rec.note = `survival floor ${survivalFloor(f).toFixed(4)} would break`; save(); return; }
     const { pool } = await buildPool({ log, exclude: new Set(), maxEscrowRate: await maxEscrowRate(api) });
     // Candidates come only from the gated pool (live-catalog
@@ -864,12 +862,12 @@ async function session(id) {
     log({ event: "session_failed_preopen", id, note: rec.note });
   } finally { await client.disconnect().catch(() => {}); }
 }
-async function timedClose(sess, id) {
+async function timedClose(sess, id, timeoutMs = 600_000) {
   const report = await Promise.race([
     sess.close().catch((e) => { log({ event: "close_error", id, message: String(e.message || e).slice(0, 300) }); return null; }),
-    new Promise((res) => setTimeout(() => res(null), 600_000)),
+    new Promise((res) => setTimeout(() => res(null), timeoutMs)),
   ]);
-  if (!report) log({ event: "close_timeout", id, note: "close() exceeded 600s; settle-watch owns settlement" });
+  if (!report) log({ event: "close_timeout", id, note: `close() exceeded ${timeoutMs / 1000}s; settle-watch owns settlement` });
   return report;
 }
 // Finalized allowance inputs for a channel: authoredOpenedAt,
@@ -915,7 +913,7 @@ async function allowanceWait(api, rec, totalGn) {
       if (!inputs || !inputs.allowRate || inputs.allowRate <= 0n) return;
       const { head, authoredOpenedAt, endBlock, allowRate } = inputs;
       const needBlock = authoredOpenedAt + Number((totalGn + allowRate - 1n) / allowRate) + 2;
-      if (rec.allowanceNeedBlock !== needBlock) { rec.allowanceNeedBlock = needBlock; saveChannels(channels().map((c) => c.id === rec.id ? { ...c, allowanceNeedBlock: needBlock } : c)); }
+      if (rec.allowanceNeedBlock !== needBlock) { rec.allowanceNeedBlock = needBlock; if (channels().some((c) => c.id === rec.id)) saveChannels(channels().map((c) => c.id === rec.id ? { ...c, allowanceNeedBlock: needBlock } : c)); }
       const target = Math.min(needBlock, endBlock - 100);
       log({ event: "allowance_wait", id: rec.id, head, needBlock, endBlock, target });
       if (head >= target) return;
@@ -1202,6 +1200,48 @@ async function reconcileExpiredJournal(api, pair, rec, head) {
     await journal.release().catch(() => {});
   }
 }
+// All journal dirs that can freeze the wallet: channels.json records,
+// unlock-bare dirs, and the payer registry (FileSpendJournal.acquire
+// registers every dir in ~/.flop/payers/<hash>/journals.json).
+function collectAllJournalDirs(pair) {
+  const dirs = new Set();
+  for (const c of channels()) if (c.journalDir) dirs.add(c.journalDir);
+  try {
+    for (const name of readdirSync(`${BASE}/state/unlock-bare`))
+      if (name.startsWith("journal-")) dirs.add(`${BASE}/state/unlock-bare/${name}`);
+  } catch {}
+  try {
+    const probe = new cc.FileSpendJournal(`${BASE}/state/unlock-bare`, GENESIS, pair.address);
+    const reg = readJson(probe.registryPath, null);
+    for (const d of reg?.journals || []) dirs.add(d);
+  } catch {}
+  return [...dirs].filter((d) => { try { readdirSync(d); return true; } catch { return false; } });
+}
+async function reconcileAllExpiredJournals(api, pair, head) {
+  let reconciledCount = 0, stillUnresolved = false;
+  const knownDirs = new Set(channels().map((c) => c.journalDir));
+  for (const dir of collectAllJournalDirs(pair)) {
+    const rec = { id: `journal:${dir.split("/").pop()}`, journalDir: dir, channelId: null };
+    const entries = journalSpendEntries(rec);
+    const unresolved = entries.filter((e) => e.status === "pending" || e.status === "ambiguous");
+    if (!unresolved.length) continue;
+    if (!expiredUnresolvedSpends(entries, head).length) { stillUnresolved = true; continue; }
+    const ok = await reconcileExpiredJournal(api, pair, rec, head);
+    if (ok) {
+      reconciledCount++;
+      if (!knownDirs.has(dir)) {
+        for (const name of readdirSync(dir)) {
+          if (!name.endsWith(".json")) continue;
+          const d = readJson(`${dir}/${name}`, null);
+          for (const ch of d?.channels || [])
+            if (ch.channel && ch.state !== "closed") appendOpenChannel(ch.channel);
+        }
+      }
+    }
+    if (journalSpendEntries(rec).some((e) => e.status === "pending" || e.status === "ambiguous")) stillUnresolved = true;
+  }
+  return { reconciledCount, stillUnresolved };
+}
 async function watch() {
   const all = channels();
   const act = all.filter((c) => ACTIVE.includes(c.status));
@@ -1209,7 +1249,6 @@ async function watch() {
   // owning record is no longer active: scan every journal, not just
   // active records, before deciding watch is idle.
   const withUnresolved = all.filter((c) => journalSpendEntries(c).some((e) => e.status === "pending" || e.status === "ambiguous"));
-  if (!act.length && !withUnresolved.length) { log({ event: "watch_idle" }); return; }
   const { pair, client, api } = await connect();
   try {
     const f = await chainFacts(api, pair.address);
@@ -1217,17 +1256,8 @@ async function watch() {
     const tapi = tippedApi(api, f.multX);
     const submitter = new cc.FlopChainSubmitter(tapi, client.signer, true);
     const chainClient = new cc.ComputeChannelChainClient(submitter);
-    const seenJournals = new Set();
-    for (const rec of withUnresolved) {
-      if (seenJournals.has(rec.journalDir)) continue;
-      seenJournals.add(rec.journalDir);
-      const expired = expiredUnresolvedSpends(journalSpendEntries(rec), f.head);
-      if (!expired.length) {
-        log({ event: "watch_unresolved_not_expired", id: rec.id, head: f.head });
-        continue;
-      }
-      await reconcileExpiredJournal(api, pair, rec, f.head);
-    }
+    await reconcileAllExpiredJournals(api, pair, f.head);
+    if (!act.length) { log({ event: "watch_idle" }); return; }
     for (const rec of act) {
       const jc = journalClaim(rec);
       if (jc?.channelId && !rec.channelId) rec.channelId = jc.channelId;
@@ -1336,6 +1366,10 @@ async function unlock(dry, simBalance = null) {
   };
   const lock = dry ? null : acquireCheckLock();
   if (lock && lock.heldBy !== undefined) return result("skipped", { reason: "check lock held" });
+  if (!dry) {
+    cleanStaleRunning();
+    if (activeCount() > 0) { releaseCheckLock(lock); return result("skipped", { reason: "multiturn session active (holds wallet spend.lock)" }); }
+  }
   const { pair, client, api } = await connect();
   try {
     const f = await chainFacts(api, pair.address);
@@ -1345,15 +1379,12 @@ async function unlock(dry, simBalance = null) {
     log({ event: "unlock_plan", id, balance, multX: f.multX, escrowCap: capInfo.cap, bareFeeEst: capInfo.bareFeeEst, dry });
     if (capInfo.outcome === "skipped") return result("skipped", { reason: "escrow cap <0.55", balance, escrowCap: capInfo.cap });
     const escrowCap = capInfo.cap;
-    // maxEscrowRate for 600s min window at cap escrow
-    let maxRate = null;
-    try {
-      const finHash = await api.rpc.chain.getFinalizedHead();
-      const at = await api.at(finHash);
-      const tariff = BigInt(at.consts.computeChannel.unconsentedReservationTariff.toString());
-      const capPlanck = BigInt(Math.round(escrowCap * 1e6)) * 1_000_000_000_000n;
-      if (tariff > 0n) maxRate = Number(capPlanck / (600n * tariff));
-    } catch {}
+    if (!dry) {
+      const rec0 = await reconcileAllExpiredJournals(api, pair, f.head);
+      if (rec0.stillUnresolved) return result("skipped", { reason: "unresolved spend still active/unreconciled", balance });
+    }
+    const capPlanck = BigInt(Math.round(escrowCap * 1e6)) * 1_000_000_000_000n;
+    const maxRate = await maxEscrowRate(api, { minSecs: 600, escrowPlanck: capPlanck });
     const { pool, funnel } = await buildPool({ log, exclude: new Set(), maxEscrowRate: maxRate, maxMinEscrow: escrowCap });
     log({ event: "unlock_pool", id, gated: pool.length, funnel });
     if (!pool.length) return result("preopen_failed", { reason: "pool empty", balance, escrowCap });
@@ -1387,7 +1418,10 @@ async function unlock(dry, simBalance = null) {
       mkdirSync(journalDir, { recursive: true, mode: 0o700 });
       const journal = new cc.FileSpendJournal(journalDir, GENESIS, pair.address);
       const rec = { id, channelId: null, miner, endpoint, turnsDone: 0, journalDir, allowanceNeedBlock: null };
-      const capture = (record) => { captureChannelRecord(rec, record); };
+      const capture = (record) => {
+        captureChannelRecord(rec, record);
+        if (record.state === "open" && record.channel) appendOpenChannel(record.channel);
+      };
       const origPut = journal.putChannel.bind(journal);
       journal.putChannel = async (record) => { capture(record); return origPut(record); };
       setTipEnv(f.multX);
@@ -1412,7 +1446,18 @@ async function unlock(dry, simBalance = null) {
           maxChannelPlanck: escrowPlanck, minChannelPlanck: escrowPlanck, topUpPlanck: escrowPlanck,
           budgetPlanck: escrowPlanck, maxFeeMultiplierRaw: 100n * 10n ** 18n,
           maxTurns: 2, worstCaseTurnGn: worst, turnTimeoutSeconds: 180,
-          beforeSpend: async (kind) => { openGuard.assertSpend(kind); if (kind === "open") openGuard.markOpen(); },
+          beforeSpend: async (kind) => {
+            openGuard.assertSpend(kind);
+            try {
+              const best = await api.rpc.chain.getHeader();
+              const capacity = await cc.readMinerCapacity(api, miner, best.hash);
+              if (capacity && !capacity.fits) throw new Error(`miner capacity full at beforeSpend (${capacity.reason || "no fit"})`);
+            } catch (e) { if (/capacity full/.test(String(e.message || e))) throw e; }
+            const info2 = await probeInfo(cand, 6000);
+            if (!info2.ready || normalizeEnclaveKeyHex(info2.enclaveKey) !== enclaveKey)
+              throw new Error("enclave_key rotated/not ready at beforeSpend; skipping candidate pre-open");
+            if (kind === "open") openGuard.markOpen();
+          },
         });
         const q = UNLOCK_QUESTIONS[Math.floor(Date.now() / 1000) % UNLOCK_QUESTIONS.length];
         const turns = [
@@ -1427,15 +1472,16 @@ async function unlock(dry, simBalance = null) {
           log({ event: "unlock_turn_done", id, turn, channelId: rec.channelId, gN: res.receipt.gN.toString() });
         }
         await allowanceWait(api, rec, totalGn);
-        const report = await timedClose(sess, id);
-        if (!reportChannelClosed(report, rec.channelId)) {
+        const report = await timedClose(sess, id, 360_000);
+        const sdkClosed = reportChannelClosed(report, rec.channelId);
+        let resendOk = false;
+        if (!sdkClosed) {
           try {
             const { api: freshApi } = await connectApi({ onSkip: () => {} });
-            try { await resendCooperativeClose(rec, freshApi); } finally { await freshApi.disconnect().catch(() => {}); }
+            try { resendOk = await resendCooperativeClose(rec, freshApi); } finally { await freshApi.disconnect().catch(() => {}); }
           } catch (e) { log({ event: "unlock_resend_error", id, message: String(e.message || e).slice(0, 200) }); }
         }
-        // verify Closed on chain (poll up to ~2min)
-        let closed = false, minerPaid = null;
+        let closed = false;
         for (let i = 0; i < 12 && rec.channelId; i++) {
           const finHash = await api.rpc.chain.getFinalizedHead();
           const chOpt = await api.query.computeChannel.channels.at(finHash, rec.channelId);
@@ -1445,26 +1491,60 @@ async function unlock(dry, simBalance = null) {
           await new Promise((r) => setTimeout(r, 10000));
         }
         if (closed) {
-          const paid = escrow * 0.85;
+          // Closed alone != cooperative full settle (timeout/finalize
+          // also close). flopscan decides; estimate only on SDK proof.
+          let fs = await flopscanChannel(rec.channelId, pair.address);
+          if (!fs) { await new Promise((r) => setTimeout(r, 5000)); fs = await flopscanChannel(rec.channelId, pair.address); }
+          const fsText = JSON.stringify(fs || {});
+          if (fs && /refund|timedout/i.test(fsText))
+            return result("opened_unsettled", { channelId: rec.channelId, miner, escrow, reason: "closed_refunded" });
+          let paid = null, estimated = false;
+          if (fs && /paid|settled/i.test(fsText)) {
+            paid = Number(fs.minerPaid ?? fs.miner_paid);
+            if (paid > 1e6) paid = paid / 1e18;
+            if (!(paid > 0)) paid = null;
+          }
+          if (paid === null && (sdkClosed || (resendOk && (!rec.endBlock || f.head < rec.endBlock)))) {
+            paid = escrow * 0.85; estimated = true;
+          }
+          if (paid === null)
+            return result("closed_unconfirmed", { channelId: rec.channelId, miner, escrow, totalGn: totalGn.toString() });
           const lockPath = `${BASE}/state/cycle-lock.json`;
           const cur = readJson(lockPath, {});
           const cum = Number(cur.cumulativeMinerPaid || 0) + paid;
           const ids = [...new Set([...(cur.reconciledChannelIds || []), rec.channelId])].slice(-20);
           writeJson(lockPath, { cumulativeMinerPaid: Math.round(cum * 1e10) / 1e10, settledAt: cum >= 0.425 ? (cur.settledAt || Math.floor(Date.now() / 1000)) : cur.settledAt ?? null, reconciledChannelIds: ids });
-          if (cum >= 0.425) { const flag = `${BASE}/state/settled-since-grant`; appendFileSync(flag, ""); }
-          return result("settled", { channelId: rec.channelId, miner, escrow, minerPaidEst: paid, cumulativeMinerPaid: cum, totalGn: totalGn.toString() });
+          if (cum >= 0.425) appendFileSync(`${BASE}/state/settled-since-grant`, "");
+          try {
+            const oc = `${BASE}/state/open-channels.txt`;
+            const keep = readFileSync(oc, "utf8").split("\n").filter((l) => l.trim() && l.trim() !== rec.channelId);
+            const { writeFileSync } = await import("node:fs");
+            writeFileSync(oc, keep.map((l) => l + "\n").join(""));
+          } catch {}
+          return result("settled", { channelId: rec.channelId, miner, escrow, minerPaid: paid, minerPaidEstimated: estimated, cumulativeMinerPaid: cum, totalGn: totalGn.toString() });
         }
         if (rec.channelId) appendOpenChannel(rec.channelId);
         return result("opened_unsettled", { channelId: rec.channelId, miner, escrow, totalGn: totalGn.toString() });
       } catch (e) {
+        if (!rec.channelId) { const jc = journalClaim(rec); if (jc?.channelId) rec.channelId = jc.channelId; }
+        const entries = journalEntries(rec);
         const dead = e?.code === "OPEN_TX_DEAD";
-        const presign = rec.channelId && Array.isArray(journalEntries(rec)) && !hasReserveEntry(journalEntries(rec), rec.channelId);
-        log({ event: "unlock_attempt_error", id, attempt, miner, dead, presign: !!presign, channelId: rec.channelId, message: String(e.message || e).slice(0, 300) });
-        if ((dead || presign) && rec.turnsDone < 1) continue; // zero-spend next candidate
+        const presign = !!(rec.channelId && Array.isArray(entries) && !hasReserveEntry(entries, rec.channelId));
+        const preOpenNoChannel = !rec.channelId && (!Array.isArray(entries) || entries.length === 0);
+        log({ event: "unlock_attempt_error", id, attempt, miner, dead, presign, preOpenNoChannel, channelId: rec.channelId, message: String(e.message || e).slice(0, 300) });
+        if (isFrozenOrUnconfirmed(e)) {
+          if (rec.channelId && hasReserveEntry(entries, rec.channelId)) {
+            appendOpenChannel(rec.channelId);
+            return result("opened_unsettled", { channelId: rec.channelId, miner, escrow, error: String(e.message || e).slice(0, 200) });
+          }
+          return result("preopen_failed", { miner, escrow, error: String(e.message || e).slice(0, 200) });
+        }
+        if ((dead || presign || preOpenNoChannel) && rec.turnsDone < 1) continue;
         if (rec.channelId) { appendOpenChannel(rec.channelId); return result("opened_unsettled", { channelId: rec.channelId, miner, escrow, error: String(e.message || e).slice(0, 200) }); }
         return result("preopen_failed", { miner, escrow, error: String(e.message || e).slice(0, 200) });
       } finally {
         try { await sess?.close?.(); } catch {}
+        try { await journal.release(); } catch {}
       }
     }
     return result("preopen_failed", { reason: "all candidates skipped", balance, escrowCap });

@@ -405,7 +405,8 @@ export async function buildPool({ log = () => {}, exclude = new Set(), probe = t
   for (const c of gated) if (!diversified.includes(c)) diversified.push(c);
   // shuffle same-tier head (free>=3 band, subset rate within 0.03)
   if (diversified.length >= 2) {
-    const head = diversified.filter((c) => (c.freePlaces ?? 0) >= 3 && Math.abs((c.subsetRate ?? c.coopRate ?? 0) - (diversified[0].subsetRate ?? diversified[0].coopRate ?? 0)) <= 0.03);
+    const known = (c) => (c.minEscrow != null && c.minEscrow <= maxMinEscrow ? 0 : 1);
+    const head = diversified.filter((c) => (c.freePlaces ?? 0) >= 3 && Math.abs((c.subsetRate ?? c.coopRate ?? 0) - (diversified[0].subsetRate ?? diversified[0].coopRate ?? 0)) <= 0.03 && (maxMinEscrow >= 1.0 || known(c) === known(diversified[0])));
     for (let i = head.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       const a = diversified.indexOf(head[i]), b = diversified.indexOf(head[j]);
