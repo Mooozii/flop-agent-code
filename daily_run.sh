@@ -810,7 +810,7 @@ failed=[t for t in d.get('failed_burns', d.get('attempts',[])) if now-int(t)<864
 cycle_start=int(d.get('cycle_started_at') or (failed[0] if failed else now))
 cycle=int(d.get('cycle_failed_burns', len(failed)))
 if now-cycle_start>=86400: cycle=0; cycle_start=now
-if mult<=70:
+if mult<=float(os.environ.get('FLOP_SINGLE_FEE_GATE_X','70')):
     high_since=None
 else:
     high_since=d.get('high_since') or now

@@ -32,7 +32,7 @@ export async function signClaimMessage(BASE, pub, msg) {
   if (!Keyring) throw new Error('keyring not found for keystore fallback');
   const ks = JSON.parse(fs.readFileSync(path.join(BASE, 'identity/keystore.json'), 'utf8'));
   const pw = process.env.FLOP_PW || fs.readFileSync(path.join(BASE, 'identity/password.txt'), 'utf8').trim();
-  const pair = new Keyring({ type: 'ed25519' }).addFromJson(ks);
+  const pair = new Keyring({ type: ks.encoding?.content?.[1] ?? 'ed25519', ss58Format: 42 }).addFromJson(ks);
   pair.decodePkcs8(pw);
   if (pair.address !== pub.address) throw new Error('key mismatch');
   return '0x' + Buffer.from(pair.sign(msgBytes)).toString('hex');

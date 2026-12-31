@@ -26,6 +26,11 @@ export PATH="$BASE/local/node_modules/.bin:$PATH"
 
 mkdir -p "$STATE"
 [ -f "$STATE/local.env" ] && { set -a; source "$STATE/local.env"; set +a; }
+# Proxy source: proxies.json > legacy credential pool > direct only.
+PROXY_COUNT=$(python3 -c "import json;print(len([r for r in json.load(open('$STATE/proxies.json')) if r.get('host') and r.get('port')]))" 2>/dev/null || echo 0)
+if [ "${PROXY_COUNT:-0}" -gt 0 ] 2>/dev/null; then RESIDENTIAL_ENABLED=1; PROXY_MODE=json
+elif [ -f "$HOME/workspace/oracle-arm/jphome-fingerprint-credentials.txt" ] || [ -f "$HOME/workspace/oracle-arm/proxy-credentials.txt" ] || [ -f "$HOME/workspace/oracle-arm/residential-fingerprint-credentials.txt" ]; then RESIDENTIAL_ENABLED=1; PROXY_MODE=legacy
+else RESIDENTIAL_ENABLED=0; PROXY_MODE=none; echo "[poll] no proxies.json/legacy credentials; direct lines only (RESIDENTIAL_ENABLED=0)" >> "$LOG"; fi
 # kill -0 alone is not enough: a dead poll loop's pid can be reused by an
 # unrelated process (2026-12-22 false-alive blocked restart ~6 min).
 # Verify the pid's cmdline really is poll_claim.sh.

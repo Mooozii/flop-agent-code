@@ -12,6 +12,7 @@ import tls from 'node:tls';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const BASE = process.env.FLOP_BASE || path.dirname(new URL(import.meta.url).pathname);
+const home = process.env.HOME;
 // util-crypto: prefer the persistent local install under ~/workspace/flop-testnet/local
 // (home survives VM replacement; /usr/lib/node_modules does not — CLI was wiped
 // 2026-12-01 18:49 and 20:25 JST). Fall back to the global install if present.
@@ -99,7 +100,22 @@ if (process.argv[3] === 'residential' || process.argv[3] === 'residential-probe'
   const socksPort = probe ? Number(process.argv[4])
     : Number(process.env.FLOP_residential_PORT || active.port || 10000);
   const [poolLabel, poolExit] = residential_POOL[socksPort] || ['jp-03-legacy', '0.0.0.0'];
-  let socksHost, socksUser, socksPw;
+  let socksHost, socksUser, socksPw, viaHttpProxy = true, httpProxyUrl = null;
+  const { loadProxies } = await import('./local/claim_signer.mjs');
+  const proxyEntries = isAws ? [] : loadProxies(BASE);
+  if (proxyEntries.length) {
+    let entry = null;
+    const sel = process.argv[4];
+    if (probe && sel !== undefined) entry = proxyEntries.find((e) => String(e.port) === sel || e.label === sel) || proxyEntries[Number(sel)] || null;
+    if (!entry) {
+      let act = {}; try { act = JSON.parse(fs.readFileSync(path.join(BASE, 'state/residential-active.json'), 'utf8')); } catch {}
+      entry = proxyEntries[act.index ?? 0] || proxyEntries.find((e) => e.port === act.port) || proxyEntries[0];
+    }
+    socksHost = entry.host; socksPort = Number(entry.port);
+    socksUser = entry.user || ''; socksPw = entry.pass || '';
+    poolLabel = entry.label || 'residential'; poolExit = entry.expectedExit || '';
+    viaHttpProxy = !!entry.viaHttpProxy; httpProxyUrl = entry.httpProxy || null;
+  }
   if (socksPort === 10000) {
     const credLine = fs.readFileSync(path.join(home, 'workspace/oracle-arm/proxy-credentials.txt'), 'utf8')
       .split('\n').find(l => l.startsWith('micro-1 '));
@@ -111,7 +127,7 @@ if (process.argv[3] === 'residential' || process.argv[3] === 'residential-probe'
     [, , socksHost, , socksUser, socksPw] = credLine.trim().split(/\s+/);
   }
   const targetHost = probe ? 'api.ipify.org' : 'faucet.flop.network';
-  const proxy = new URL(process.env.https_proxy || process.env.HTTPS_PROXY);
+  const proxy = viaHttpProxy ? new URL(httpProxyUrl || process.env.https_proxy || process.env.HTTPS_PROXY) : null;
   const deadline = Date.now() + Number(process.env.FLOP_residential_DEADLINE_MS || 20000);
   const remaining = () => Math.max(1000, deadline - Date.now());
   // Reject on clean close too, not just 'error': when the residential
