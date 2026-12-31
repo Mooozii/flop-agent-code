@@ -1254,10 +1254,12 @@ async function watch() {
   const withUnresolved = all.filter((c) => journalSpendEntries(c).some((e) => e.status === "pending" || e.status === "ambiguous"));
   if (!act.length) {
     try {
-      const addr = readJson(`${BASE}/identity/identity.json`, {}).address;
-      const anyUnresolved = addr && collectAllJournalDirs({ address: addr })
-        .some((d) => journalSpendEntries({ journalDir: d }).some((e) => e.status === "pending" || e.status === "ambiguous"));
-      if (!anyUnresolved) { log({ event: "watch_idle" }); return; }
+      const addr = readJson(`${BASE}/identity.json`, {}).address;
+      if (addr) {
+        const anyUnresolved = collectAllJournalDirs({ address: addr })
+          .some((d) => journalSpendEntries({ journalDir: d }).some((e) => e.status === "pending" || e.status === "ambiguous"));
+        if (!anyUnresolved) { log({ event: "watch_idle" }); return; }
+      }
     } catch {}
   }
   const { pair, client, api } = await connect();
