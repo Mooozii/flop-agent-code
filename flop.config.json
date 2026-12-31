@@ -157,7 +157,7 @@
       "flopscanCacheHours": 1,
       "kiyo": "sort-only, never eligibility gate",
       "probeDiscipline": "random-tunnel domains (trycloudflare.com/ngrok-free.app/loca.lt/lhr.life/serveo.net) filtered after entries; direct probeInfo only on ranked gated head after catalog/maxEscrowRate/coop>=0.80/subset>=0.85 gates+sort, batches of 4, max 10 probed, early stop at 4 ready+valid enclaveKey; unprobed tail never admitted; single-turn miner_probe same tunnel filter, batches of 4, max 12, early stop at 5 ready",
-      "bareUnlock": "multiturn_run.mjs --unlock 2-turn bare-open fallback when offer indexer 502/503 / pool empty / all no-live-offer: escrow cap min(1.0, bal-mult*0.010-tip-0.27), skip <0.55, window 600-1200s, turnTimeout 180, isolated state/unlock-bare, never ramp.json; indexer 502/503 zero-fee no cooldown/burn/exception",
+      "bareUnlock": "multiturn_run.mjs --unlock 2-turn bare-open fallback when offer indexer 502/503 / pool empty / all no-live-offer: escrow cap min(1.0, bal-mult*0.010-tip-0.27), skip <0.55, window 600-1200s, turnTimeout 180, isolated state/unlock-bare, never ramp.json; indexer 502/503 zero-fee no cooldown/burn/quota",
       "batchBStatus": "two live validations settled PAID (2026-12-29 + 2026-12-30, minerPaid 0.85 each, voucher up both, streak=2 voucherStreak=2); enable at balance>=15 + survival floor; multi-process parallel fixed 1 (wallet spend.lock)",
       "minEscrowMax": 1.0,
       "model": "qwen/qwen3-14b",

@@ -1484,9 +1484,9 @@ PYEOF
     UL_CHANNEL=$(printf '%s' "$UL_LINE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('channelId',''))" 2>/dev/null)
     if [ "$UL_RC" = "124" ] || [ "$UL_RC" = "137" ] || [ "$UL_RC" = "143" ] || [ -z "$UL_OUTCOME" ]; then
       local UL_BAL_NOW; UL_BAL_NOW=$(read_balance)
-      if [ -z "$UL_BAL_NOW" ] || python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER')-float('$UL_BAL_NOW') >= 0.5 else 1)" 2>/dev/null; then
+      if ! { [ "$UL_BAL_NOW" != "?" ] && [ -n "$UL_BAL_NOW" ] && python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER')-float('$UL_BAL_NOW') < 0.5 else 1)" 2>/dev/null; }; then
         local REC_ADDED
-        REC_ADDED=$(timeout 180 node "$BASE/local/settled_reconcile.mjs" 20 0.425 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('added',0))" 2>/dev/null || echo 0)
+        REC_ADDED=$(timeout 180 node "$BASE/local/settled_reconcile.mjs" 20 0.425 2>/dev/null | python3 -c "import re,sys; m=re.search(r'settled_reconcile_result added=(\d+)', sys.stdin.read()); print(m.group(1) if m else 0)" 2>/dev/null || echo 0)
         if python3 -c "import sys; sys.exit(0 if float('${REC_ADDED:-0}') > 0 else 1)" 2>/dev/null; then
           SETTLED=true; consume_unlock_exception settled; log "bare unlock timeout-killed but settled_reconcile added=$REC_ADDED; settled"
         else

@@ -31,7 +31,7 @@ if cache.get('updatedAt') and now - cache['updatedAt'] < TTL and cache.get('mine
 
 miners = set()
 endpoint_of = {}
-for f in ('ep-live.json', 'ep-flopmesh.json', 'ep-tensormesh.json', 'ep-mintfleet.json', 'ep-flopmesh-ads.json', 'ep-hayes-all.json'):
+for f in ('ep-live.json', 'ep-flopmesh.json', 'ep-tensormesh.json', 'ep-mintfleet.json'):
     d = load(os.path.join(STATE, f), {})
     rows = d if isinstance(d, list) else (d.get('miners') or d.get('data') or d.get('ads') or d.get('endpoints') or [])
     for m in rows:

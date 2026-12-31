@@ -3,9 +3,7 @@
 // topUp (max=min=budget=1.0, beforeSpend refuses topUp), parallel
 // fixed 1 in multi-process mode (wallet spend.lock). MIN_BALANCE 15
 // + survival floor gate non-unlock
-// (10<=x<15) lowers only the balance gate for that invocation and
-// its spawned session; heartbeat/hook runs without it keep 15.
-// All other gates (fee/reserve/slots/pool/paymentInfo) unchanged.
+// spend.
 // spend. Fee gate 100x (maxFeeMultiplierRaw 100n*10n**18n).
 // settle-watch paymentInfo hard gate: forceSettle+finalize estimated
 // fees >1.5 FLOP => never auto-submit, ALERT + keep journal claim.
@@ -430,6 +428,7 @@ async function checkInner(dry) {
     const f = await chainFacts(api, pair.address);
     setTipEnv(f.multX);
     const lim = slotLimit(f.balance), act = activeCount();
+    log({ event: "check", multX: f.multX, balance: f.balance, head: f.head, streak: r.streak, voucherStreak: r.voucherStreak ?? 0, slotLimit: lim, active: act, dry, enabled: existsSync(`${MT}/enabled`) });
     // Early exit BEFORE buildPool (non-dry only): when fee/balance/
     // reserve/slots already forbid launching, never probe miners.
     // Probing dozens of miner domains every heartbeat only pops
@@ -437,6 +436,7 @@ async function checkInner(dry) {
     // Dry-run keeps full pool diagnostics. Gates unchanged.
     if (!dry) {
       if (f.multX > FEE_GATE_X) { log({ event: "check_skip", reason: `fee gate: multiplier ${f.multX}x > ${FEE_GATE_X}x (early, no pool probe)` }); return; }
+      if (f.balance < MIN_BALANCE) { log({ event: "check_skip", reason: `balance ${f.balance} <${MIN_BALANCE} (early, no pool probe)` }); return; }
       if (!reserveOk(f)) { log({ event: "check_skip", reason: `survival floor ${survivalFloor(f).toFixed(4)} would break: projected ${projectedAfterOpen(f).toFixed(4)} (early, no pool probe)` }); return; }
       if (act >= lim) { log({ event: "check_skip", reason: `slots full ${act}/${lim} (early, no pool probe)` }); return; }
     }
@@ -472,6 +472,7 @@ async function checkInner(dry) {
       log({ event: "check_skip", reason: "pool[0] miner already has a running session; not launching" }); return;
     }
     const id = `mt-${Date.now()}`;
+    const rec = { id, channelId: null, miner: pool[0].miner, endpoint: pool[0].endpoint, status: "running", startedAt: new Date().toISOString(), turnsDone: 0, totalGn: "0", journalDir: `${MT}/journal-${id}`, pid: null, voucherBefore: await voucherBalance(api, pair.address) };
     const all = channels(); all.push(rec); saveChannels(all);
     const out = openSync(`${MT}/logs/${id}.log`, "a");
     const child = spawn(process.execPath, [`${BASE}/multiturn_run.mjs`, "--session", id], { detached: true, stdio: ["ignore", out, out] });
@@ -561,7 +562,9 @@ async function session(id) {
   try {
     const f = await chainFacts(api, pair.address);
     setTipEnv(f.multX);
+    log({ event: "session_start", id, multX: f.multX, balance: f.balance });
     if (f.multX > FEE_GATE_X) { rec.status = "failed_preopen"; rec.note = `fee gate ${f.multX}x`; save(); return; }
+    if (f.balance < MIN_BALANCE) { rec.status = "failed_preopen"; rec.note = `balance ${f.balance} <${MIN_BALANCE}`; save(); return; }
     if (!reserveOk(f)) { rec.status = "failed_preopen"; rec.note = `survival floor ${survivalFloor(f).toFixed(4)} would break`; save(); return; }
     const { pool } = await buildPool({ log, exclude: new Set(), maxEscrowRate: await maxEscrowRate(api) });
     // Candidates come only from the gated pool (live-catalog
@@ -1249,6 +1252,14 @@ async function watch() {
   // owning record is no longer active: scan every journal, not just
   // active records, before deciding watch is idle.
   const withUnresolved = all.filter((c) => journalSpendEntries(c).some((e) => e.status === "pending" || e.status === "ambiguous"));
+  if (!act.length) {
+    try {
+      const addr = readJson(`${BASE}/identity/identity.json`, {}).address;
+      const anyUnresolved = addr && collectAllJournalDirs({ address: addr })
+        .some((d) => journalSpendEntries({ journalDir: d }).some((e) => e.status === "pending" || e.status === "ambiguous"));
+      if (!anyUnresolved) { log({ event: "watch_idle" }); return; }
+    } catch {}
+  }
   const { pair, client, api } = await connect();
   try {
     const f = await chainFacts(api, pair.address);
@@ -1481,9 +1492,10 @@ async function unlock(dry, simBalance = null) {
             try { resendOk = await resendCooperativeClose(rec, freshApi); } finally { await freshApi.disconnect().catch(() => {}); }
           } catch (e) { log({ event: "unlock_resend_error", id, message: String(e.message || e).slice(0, 200) }); }
         }
-        let closed = false;
+        let closed = false, closedHead = null;
         for (let i = 0; i < 12 && rec.channelId; i++) {
           const finHash = await api.rpc.chain.getFinalizedHead();
+          closedHead = (await api.rpc.chain.getHeader(finHash)).number.toNumber();
           const chOpt = await api.query.computeChannel.channels.at(finHash, rec.channelId);
           const ch = chOpt?.isSome ? chOpt.unwrap() : null;
           const state = ch ? Object.keys(ch.state.toJSON())[0] : null;
@@ -1504,7 +1516,7 @@ async function unlock(dry, simBalance = null) {
             if (paid > 1e6) paid = paid / 1e18;
             if (!(paid > 0)) paid = null;
           }
-          if (paid === null && (sdkClosed || (resendOk && (!rec.endBlock || f.head < rec.endBlock)))) {
+          if (paid === null && (sdkClosed || (resendOk && (!rec.endBlock || (closedHead !== null && closedHead < rec.endBlock))))) {
             paid = escrow * 0.85; estimated = true;
           }
           if (paid === null)

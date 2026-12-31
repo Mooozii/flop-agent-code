@@ -36,7 +36,7 @@ chk('cycle lock timeout 48h', cfg['cycleLock']['timeoutHours'] == 48 and 'CYCLE_
 chk('cycle lock resets', 'cycle lock reset: grant landed' in daily and 'agent_spend_missing' in daily)
 chk('cycle lock poll reset', 'cycle-lock.json' in open('poll_claim.sh').read() and 'failed-burn counter reset' in open('poll_claim.sh').read())
 chk('grant vs refund delta', 'GRANT_LANDED=0' in daily and '>=4.0' in daily and 'refund/transfer-sized, NOT a grant' in daily)
-chk('multi min balance 15 unlock-only', cfg['multiTurn']['minBalanceToOpen'] == 15 and 'MIN_BALANCE = 15' in mt)
+chk('multi min balance 15 unlock-only', cfg['multiTurn']['minBalanceToOpen'] == 15 and 'MIN_BALANCE = 15' in mt and 'balance < MIN_BALANCE' in mt and 'const rec = { id, channelId: null' in mt)
 chk('cycle lock failed wait refund', 'failed-wait-refund.json' in daily and 'CYCLE LOCK:' in daily)
 chk('kiyo overlay daily', cfg['kiyoIndex']['staleAfterSeconds'] == 1800 and 'kiyo_index.py' in daily and 'kiyo_success' in daily)
 pool = open('local/multiturn_pool.mjs').read()
