@@ -32,7 +32,7 @@ chk('rescue escrow 0.52 / gate 35', cfg['rescueMode']['escrowFlop'] == 0.52 and 
 chk('rescue trigger guards', 'settled-since-grant' in daily and 'open-channels.txt' in daily and 'RESCUE MODE:' in daily)
 chk('rescue 1 attempt / miner filter', 'MAX_ATTEMPTS=1; log "rescue mode:' in daily and "min_escrow $MINESC > $RESCUE_ESCROW" in daily)
 chk('cycle lock below 10 / paid 0.425', cfg['cycleLock']['belowBalanceFlop'] == 10 and cfg['cycleLock']['minMinerPaidFlop'] == 0.425 and 'CYCLE_LOCK_BELOW=10; CYCLE_LOCK_MIN_MINER_PAID="0.425"' in daily)
-chk('cycle lock timeout 48h', cfg['cycleLock']['timeoutHours'] == 48 and 'CYCLE_LOCK_TIMEOUT_SECS=172800' in daily)
+chk('cycle lock blind expiry disabled', cfg['cycleLock']['timeoutHours'] == 0 and 'FLOP_CYCLE_LOCK_TIMEOUT_SECS:-0' in daily and 'timeout > 0 and age > timeout' in daily)
 chk('cycle lock resets', 'cycle lock reset: grant landed' in daily and 'agent_spend_missing' in daily)
 chk('cycle lock poll reset', 'cycle-lock.json' in open('poll_claim.sh').read() and 'failed-burn counter reset' in open('poll_claim.sh').read())
 chk('grant vs refund delta', 'GRANT_LANDED=0' in daily and '>=4.0' in daily and 'refund/transfer-sized, NOT a grant' in daily)

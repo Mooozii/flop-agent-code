@@ -57,7 +57,7 @@ def cycle_open(balance, settled_paid=0.0, refill_landed=False, lock_age_h=0, fai
     if refill_landed: settled_paid = 0.0
     if balance >= c['cycleLock']['belowBalanceFlop']: return True
     if failed_open_channel: return False
-    if settled_paid >= c['cycleLock']['minMinerPaidFlop'] and lock_age_h <= c['cycleLock']['timeoutHours']: return False
+    if settled_paid >= c['cycleLock']['minMinerPaidFlop'] and (c['cycleLock']['timeoutHours'] == 0 or lock_age_h <= c['cycleLock']['timeoutHours']): return False
     return True
 def unlock_allowed(mult, failed_24h, cycle_failed, grant_landed=False):
     # Supplement: settled unlocks never increment failed counters; grant
@@ -152,6 +152,10 @@ def zombie_bare502_after(events):
 def zombie_rotate(accepted_age_s, bare502, balance, balance_at_accept, busy=False):
     if busy: return False
     return accepted_age_s > 300 and bare502 >= 5 and balance is not None and balance_at_accept is not None and balance <= balance_at_accept + 0.01
+def aws_due(now, last, cooldown_active=False):
+    # mirror poll_claim.sh aws_due: <=1 attempt/300s, cooldown blocks
+    if cooldown_active: return False
+    return now - last >= 300
 def price_ok_mirror(recent, escrow, fleet_rows=None):
     if not recent: return True
     def dropped(rows, n):
@@ -247,7 +251,8 @@ def daily_grant_decision(delta, cleared_ts=None, prev_mtime=0, tx_dup=False):
     return 'clear'
 def late_burn_mirror(candidates, accounted, settled_added, complete=True, burns=(), opened_ms=None, multiturn_ids=()):
     # Fix3: drop+no new settled+new untracked => 1 burn per channelId dedup
-    cand = [c for c in candidates if c not in accounted and c not in multiturn_ids]  # multiturn-tracked-no-burn
+    # Multi-turn tracked channels excluded (multiturn-tracked-no-burn)
+    cand = [c for c in candidates if c not in accounted and c not in multiturn_ids]
     if not cand: return (0, list(accounted))
     if not complete or settled_added is None: return (0, list(accounted))
     if settled_added > 0: return (0, list(accounted) + cand)
@@ -303,11 +308,13 @@ def mt_session_duplicate(earlier_running_alive, slot_limit):
 def mt_stale_running(status, pid_alive, channel_id, age_secs):
     # Mirror cleanStaleRunning/activeCount stale rule.
     return status == 'running' and not pid_alive and not channel_id and age_secs > 120
-def mt_check_early_skip(dry, mult, bal, reserve_ok, act, lim):
+def mt_check_early_skip(dry, mult, bal, reserve_ok, act, lim, override_min=None):
     # Mirror checkInner non-dry early exit before buildPool.
+    # Manual override lowers only balance gate, valid 10<=x<15.
     if dry: return None
     if mult > 100: return 'fee'
-    if bal < 15: return 'balance'
+    threshold = override_min if (override_min is not None and 10 <= override_min < 15) else 15
+    if bal < threshold: return 'balance'
     if not reserve_ok: return 'reserve'
     if act >= lim: return 'slots'
     return None
@@ -379,11 +386,13 @@ cases = [
     # Cycle-lock simulations (design rule)
     ('cycle bal5 settled0.85 no refill holds', cycle_open(5, settled_paid=0.85), False),
     ('cycle bal5 settled refill lands opens', cycle_open(5, settled_paid=0.85, refill_landed=True), True),
+    ('cycle 49h no blind expiry holds', cycle_open(5, settled_paid=0.85, lock_age_h=49), False),
+    ('cycle 96h no blind expiry holds', cycle_open(5, settled_paid=0.85, lock_age_h=96), False),
     ('cycle bal15 settled no refill opens (normal)', cycle_open(15, settled_paid=0.85), True),
     ('cycle bal9 failed open channel waits refund', cycle_open(9, failed_open_channel=True), False),
     ('cycle bal5 settled0.44 rescue-size holds', cycle_open(5, settled_paid=0.44), False),
     ('cycle bal5 settled0.30 below unlock opens', cycle_open(5, settled_paid=0.30), True),
-    ('cycle bal5 lock 49h stale expires opens', cycle_open(5, settled_paid=0.85, lock_age_h=49), True),
+    ('cycle bal5 lock 49h no blind expiry holds', cycle_open(5, settled_paid=0.85, lock_age_h=49), False),
     ('cycle bal9.99 settled holds', cycle_open(9.99, settled_paid=0.85), False),
     ('cycle bal10 settled opens (boundary)', cycle_open(10, settled_paid=0.85), True),
     # Kiyo overlay score (design rule): eff expected-Gn factor
@@ -491,6 +500,10 @@ cases = [
     ('fix6 fallback stale recent excluded', fallback_gate(2.02,0.39,31,0.97,5), False),
     ('fix6 zombie busy leaves bare502', zombie_bare502_after(['bare502','faucet_busy','bare502','faucet_busy','bare502']), 3),
     ('fix6 zombie pending clears bare502', zombie_bare502_after(['bare502','bare502','pending','bare502']), 1),
+    ('aws line due at 300s', aws_due(1000, 700), True),
+    ('aws line not due at 299s', aws_due(1000, 701), False),
+    ('aws line cooldown blocks even when due', aws_due(10000, 0, cooldown_active=True), False),
+    ('aws line first run due', aws_due(10000, 0), True),
     ('fix6 shuffle head2 never expands to 8', shuffle_head(list(range(12)),2,42)[2:], list(range(2,12))),
     ('fix6 shuffle head1 same-band sr-0.05 only', shuffle_head(list(range(6)),1,42,bands=[(True,True)]*3+[(True,False)]*3,srs=[0.97,0.95,0.90,0.99,0.99,0.99])[2:], list(range(2,6))),
     ('fix6 fleet trycloudflare None', fleet_key_mirror('abc.trycloudflare.com'), None),
@@ -620,6 +633,10 @@ cases = [
     ('mt check slots full early skip', mt_check_early_skip(False, 100, 20, True, 1, 1), 'slots'),
     ('mt check all gates pass builds pool', mt_check_early_skip(False, 100, 20, True, 0, 1), None),
     ('mt dry-run never early skips', mt_check_early_skip(True, 100, 14.132, True, 0, 0), None),
+    ('mt override14 bal14.132 builds pool', mt_check_early_skip(False, 100, 14.132, True, 0, 1, override_min=14), None),
+    ('mt override14 bal13.999 still skips', mt_check_early_skip(False, 100, 13.999, True, 0, 1, override_min=14), 'balance'),
+    ('mt override9 invalid keeps 15', mt_check_early_skip(False, 100, 14.132, True, 0, 1, override_min=9), 'balance'),
+    ('mt override15 invalid keeps 15', mt_check_early_skip(False, 100, 14.132, True, 0, 1, override_min=15), 'balance'),
     ('pool probe 4 ready first batch stops', probe_batch_count([1]*20, 4, 10, 4), (4, 4)),
     ('pool probe max10 when none ready', probe_batch_count([0]*20, 4, 10, 4), (10, 0)),
     ('pool probe second batch reaches 4', probe_batch_count([1,1,0,0,1,1,0,0,1,1], 4, 10, 4), (8, 4)),
@@ -644,4 +661,6 @@ node local/multiturn_minerfetch_http_test.mjs
 http_rc=$?
 node local/unlock_journal_sdk_test.mjs
 sdk_rc=$?
-[ $py_rc -eq 0 ] && [ $helpers_rc -eq 0 ] && [ $http_rc -eq 0 ] && [ $sdk_rc -eq 0 ]
+node local/faucet_helpers_test.mjs
+faucet_rc=$?
+[ $py_rc -eq 0 ] && [ $helpers_rc -eq 0 ] && [ $http_rc -eq 0 ] && [ $sdk_rc -eq 0 ] && [ $faucet_rc -eq 0 ]

@@ -53,3 +53,5 @@ Updated 2026-12-30 (Batch B v2): 15 turns (never >15), corpus >=112k chars cap 1
 
 Updated 2026-12-30 (bare unlock): mailbox indexer 502/503 (Reader capacity exhausted) classified zero-fee (no cooldown/burn/quota) with bare-open fallback; single-turn pool expanded (flopmesh endpoint-ads, hayes miners?all=1); multiturn_run.mjs --unlock/--unlock-dry-run 2-turn bare-open unlocker for balances ~2.0-14.99 (escrow cap formula, window 600-1200s, isolated state/unlock-bare); daily_run auto-fallback on pool-empty/indexer-down/all-no-offer.
 
+
+Updated 2026-12-31 (claim hardening): cycle-lock 48h blind expiry disabled (timeoutHours 0); zombieFlags structured-string classification + quick 202 one-shot /status probe; zombie rotation 120m TTL + transfer_failed terminal; 429 faucet_rate_limited per-line retryAfter cooldown. NOTE: poll_claim.sh changed — manually restart the resident poll process for it to take effect.

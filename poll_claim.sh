@@ -389,8 +389,16 @@ elif out.get('success') or out.get('txHash') or out.get('status')=='paid':
     d={'nonce':nonce,'acceptedAt':None,'bare502':0,'balanceAtAccept':None,'lastPendingAt':None}
 tmp=path+'.tmp'; json.dump(d,open(tmp,'w')); os.replace(tmp,path)
 # rotation gate: all conditions, fail closed on unknown balance
-if (d.get('acceptedAt') and now-int(d['acceptedAt'])>300 and int(d.get('bare502') or 0)>=5
-    and bal is not None and d.get('balanceAtAccept') is not None
+reason=None
+if out.get('reason') in ('transfer_failed','transfer_preparation_failed'):
+    reason=out['reason']
+    if not d.get('acceptedAt'):
+        d['acceptedAt']=now; d['balanceAtAccept']=bal
+elif d.get('acceptedAt') and now-int(d['acceptedAt'])>7200:
+    reason='pending-ttl-120m'
+elif d.get('acceptedAt') and now-int(d['acceptedAt'])>300 and int(d.get('bare502') or 0)>=5:
+    reason='bare502'
+if (reason and bal is not None and d.get('balanceAtAccept') is not None
     and bal<=float(d['balanceAtAccept'])+0.01):
     new_nonce=max(now*1000,int(nonce)+1)
     pend=os.path.join(state,'pending-nonce.txt')
@@ -399,7 +407,7 @@ if (d.get('acceptedAt') and now-int(d['acceptedAt'])>300 and int(d.get('bare502'
     if cur==str(nonce):
         open(pend,'w').write(str(new_nonce))
         json.dump({'nonce':str(new_nonce),'acceptedAt':None,'bare502':0,'balanceAtAccept':None,'lastPendingAt':None,'rotatedFrom':nonce,'rotatedAt':now},open(path,'w'))
-        print(f"ROTATE:{new_nonce}")
+        print(f"ROTATE:{new_nonce}:{reason}")
 PYEOF2
 }
 ATTEMPT=0
@@ -483,13 +491,19 @@ raise SystemExit(0 if d.get('acceptedAt') and time.time()-int(d['acceptedAt'])>3
   ZOMBIE_OUT=$(zombie_update "$OUT")
   case "$ZOMBIE_OUT" in
     ROTATE:*)
-      log "ZOMBIE 202 ROTATION: nonce $NONCE accepted >5min with >=5 bare 502, no pending/paid, balance not increased; rotating to ${ZOMBIE_OUT#ROTATE:} (state/zombie-202.json)"
-      NONCE="${ZOMBIE_OUT#ROTATE:}" ;;
+      ROT_REST="${ZOMBIE_OUT#ROTATE:}"; NONCE="${ROT_REST%%:*}"; ROT_REASON="${ROT_REST#*:}"
+      log "ZOMBIE 202 ROTATION ($ROT_REASON): nonce rotated to $NONCE, balance not increased (state/zombie-202.json)" ;;
   esac
   REASON=$(echo "$OUT$ERR" | grep -oE '"reason": *"[^"]+"' | head -1)
   # supplement: agent_spend_missing does NOT clear cycle lock here (indexer lag); daily_run grace (settledAt>600s + 2 consecutive) decides
   [ -z "$REASON" ] && REASON=$(echo "$OUT$ERR" | grep -oE 'faucet_busy|1015|ip_cooldown|ip_daily_budget|agent_spend_missing|502|FAUCET_[A-Z_]+|"status": *"pending"' | head -1)
   RESP=$(echo "$OUT $ERR" | tr '\n' ' ' | sed -E 's/"(signature|password|mnemonic|privateKey|seed|receipt)" *: *"[^"]*"/"\1":"[redacted]"/g' | head -c 600)
+  if echo "$OUT$ERR" | grep -q 'faucet_rate_limited'; then
+    RA_SEC=$(echo "$OUT$ERR" | python3 -c "import re,sys; m=re.search(r'\"retryAfterSeconds\":\s*(\d+)', sys.stdin.read()); print(m.group(1) if m else 60)" 2>/dev/null)
+    case "$FAM" in 6) CDLINE=v6 ;; residential) CDLINE=residential ;; *) CDLINE=cli ;; esac
+    python3 "$BASE/local/ip_cooldown.py" record "$CDLINE" "${RA_SEC:-60}" >> "$LOG" 2>&1
+    log "429 faucet_rate_limited on $LABEL; cooling line $CDLINE ${RA_SEC:-60}s"
+  fi
   if echo "$OUT$ERR" | grep -q 'ip_cooldown'; then
     RA_SEC=$(echo "$OUT$ERR" | python3 -c "import re,sys; m=re.search(r'\"retryAfterSeconds\":\s*(\d+)', sys.stdin.read()); print(m.group(1) if m else 3600)" 2>/dev/null)
     case "$FAM" in 6) CDLINE=v6 ;; residential) CDLINE=residential ;; *) CDLINE=cli ;; esac

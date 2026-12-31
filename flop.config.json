@@ -89,10 +89,9 @@
     "minMinerPaidFlop": 0.425,
     "resetOn": [
       "grantLanded",
-      "agent_spend_missing after 600s grace + 2 consecutive",
-      "48h expiry"
+      "agent_spend_missing after 600s grace + 2 consecutive"
     ],
-    "timeoutHours": 48
+    "timeoutHours": 0
   },
   "estOpenFeePerMultiplierX": 0.0119,
   "faucet": {

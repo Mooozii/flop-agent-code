@@ -371,6 +371,10 @@ for TRY in 1 2 3; do
   echo "$CLAIM_OUT" > "$STATE/last-claim-raw.json"
   log "claim CLI try $TRY: $(echo "$CLAIM_OUT" | python3 -c "import json,sys; d=json.load(sys.stdin); print({k:d.get(k) for k in ('ok','status','code','txHash','amount','message') if k in d})" 2>/dev/null || echo "$CLAIM_OUT" | head -c 300)"
   if echo "$CLAIM_OUT" | grep -q '"ok": true'; then break; fi
+  if echo "$CLAIM_OUT" | grep -q 'faucet_rate_limited'; then
+    RA_SEC=$(echo "$CLAIM_OUT" | python3 -c "import re,sys; m=re.search(r'\"retryAfterSeconds\":\s*(\d+)', sys.stdin.read()); print(m.group(1) if m else 60)" 2>/dev/null)
+    python3 "$BASE/local/ip_cooldown.py" record cli "${RA_SEC:-60}" | tee -a "$LOG"; break
+  fi
   if [ "$TRY" = "1" ]; then sleep 15; elif [ "$TRY" = "2" ]; then sleep 15; fi
 done
 if echo "$CLAIM_OUT" | grep -q 'ip_cooldown'; then
@@ -380,7 +384,10 @@ elif ! echo "$CLAIM_OUT" | grep -q '"ok": true'; then
   log "CLI claim not ok after 3 tries; trying direct POST same nonce"
   DIRECT_OUT=$(node "$BASE/claim_direct.mjs" "$NONCE" 2>&1)
   echo "$DIRECT_OUT" | tee -a "$LOG"
-  if echo "$DIRECT_OUT" | grep -q 'ip_cooldown'; then
+  if echo "$DIRECT_OUT" | grep -q 'faucet_rate_limited'; then
+    RA_SEC=$(echo "$DIRECT_OUT" | python3 -c "import re,sys; m=re.search(r'\"retryAfterSeconds\":\s*(\d+)', sys.stdin.read()); print(m.group(1) if m else 60)" 2>/dev/null)
+    python3 "$BASE/local/ip_cooldown.py" record cli "${RA_SEC:-60}" | tee -a "$LOG"
+  elif echo "$DIRECT_OUT" | grep -q 'ip_cooldown'; then
     RA_SEC=$(echo "$DIRECT_OUT" | python3 -c "import re,sys; m=re.search(r'\"retryAfterSeconds\":\s*(\d+)', sys.stdin.read()); print(m.group(1) if m else 3600)" 2>/dev/null)
     python3 "$BASE/local/ip_cooldown.py" record cli "${RA_SEC:-3600}" | tee -a "$LOG"
   fi
@@ -416,6 +423,10 @@ for V6TRY in 1 2 3 4; do
   log "claim IPv6 try $V6TRY: $(echo "$V6_OUT" | head -c 300)"
   echo "$V6_OUT" > "$STATE/last-claim-v6.json"
   if echo "$V6_OUT" | grep -q '"success": *true'; then log "IPv6 claim succeeded"; break; fi
+  if echo "$V6_OUT" | grep -q 'faucet_rate_limited'; then
+    RA_SEC=$(echo "$V6_OUT" | python3 -c "import re,sys; m=re.search(r'\"retryAfterSeconds\":\s*(\d+)', sys.stdin.read()); print(m.group(1) if m else 60)" 2>/dev/null)
+    python3 "$BASE/local/ip_cooldown.py" record v6 "${RA_SEC:-60}" | tee -a "$LOG"; break
+  fi
   if echo "$V6_OUT" | grep -q 'ip_cooldown'; then
     log "IPv6 also ip_cooled; stop IPv6 retries this run"
     RA_SEC=$(echo "$V6_OUT" | python3 -c "import re,sys; m=re.search(r'\"retryAfterSeconds\":\s*(\d+)', sys.stdin.read()); print(m.group(1) if m else 3600)" 2>/dev/null)
@@ -662,7 +673,7 @@ RESCUE_ESCROW="0.52"; RESCUE_FEE_GATE_X=35; RESCUE_MODE="0"
 # (settled did not count / new cycle). Stale guard: lock expires 48h after
 # settledAt (rolling 24h cap reset + queue time; after that a stuck marker
 # must not deadlock spending forever) and is then cleared with a log line.
-CYCLE_LOCK_BELOW=10; CYCLE_LOCK_MIN_MINER_PAID="0.425"; CYCLE_LOCK_TIMEOUT_SECS=172800
+CYCLE_LOCK_BELOW=10; CYCLE_LOCK_MIN_MINER_PAID="0.425"; CYCLE_LOCK_TIMEOUT_SECS="${FLOP_CYCLE_LOCK_TIMEOUT_SECS:-0}"
 GAS_RESERVE="$HARD_RESERVE"; SKIP_SPEND="0"; FEE_MULT=""; EST_OPEN_FEE=""
 # Grant detection/reset runs BEFORE fee/top-fee eval so a landed grant
 # immediately restores unlock eligibility this same run.
@@ -926,7 +937,7 @@ if settled_at is None and os.path.exists(flagp):
     settled_at=int(os.path.getmtime(flagp))
 if settled_at is None: print("0 none"); sys.exit()
 age=now-settled_at
-if age>timeout:
+if timeout > 0 and age > timeout:
     for p in (lockp,flagp):
         try: os.remove(p)
         except Exception: pass
