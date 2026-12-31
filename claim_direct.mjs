@@ -11,6 +11,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
+const BASE = process.env.FLOP_BASE || path.dirname(new URL(import.meta.url).pathname);
 // util-crypto: prefer the persistent local install under ~/workspace/flop-testnet/local
 // (home survives VM replacement; /usr/lib/node_modules does not — CLI was wiped
 // 2026-12-01 18:49 and 20:25 JST). Fall back to the global install if present.
@@ -22,7 +23,6 @@ for (const p of [
 ]) { try { u = require(p); break; } catch {} }
 if (!u) throw new Error('util-crypto not found (local or global install)');
 await u.cryptoWaitReady();
-const BASE = process.env.FLOP_BASE || path.dirname(new URL(import.meta.url).pathname);
 const pub = JSON.parse(fs.readFileSync(path.join(BASE, 'identity.json'), 'utf8'));
 const nonce = process.argv[2];
 if (!/^\d{1,19}$/.test(nonce || '')) { console.error('nonce required, decimal up to 19 digits'); process.exit(2); }
