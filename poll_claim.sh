@@ -29,7 +29,7 @@ mkdir -p "$STATE"
 # Proxy source: proxies.json > legacy credential pool > direct only.
 PROXY_COUNT=$(python3 -c "import json;print(len([r for r in json.load(open('$STATE/proxies.json')) if r.get('host') and r.get('port')]))" 2>/dev/null || echo 0)
 if [ "${PROXY_COUNT:-0}" -gt 0 ] 2>/dev/null; then RESIDENTIAL_ENABLED=1; PROXY_MODE=json
-elif [ -f "$HOME/workspace/oracle-arm/jphome-fingerprint-credentials.txt" ] || [ -f "$HOME/workspace/oracle-arm/proxy-credentials.txt" ] || [ -f "$HOME/workspace/oracle-arm/residential-fingerprint-credentials.txt" ]; then RESIDENTIAL_ENABLED=1; PROXY_MODE=legacy
+elif [ -f "$HOME/workspace/oracle-arm/proxy-credentials.txt" ] || [ -f "$HOME/workspace/oracle-arm/residential-fingerprint-credentials.txt" ]; then RESIDENTIAL_ENABLED=1; PROXY_MODE=legacy
 else RESIDENTIAL_ENABLED=0; PROXY_MODE=none; echo "[poll] no proxies.json/legacy credentials; direct lines only (RESIDENTIAL_ENABLED=0)" >> "$LOG"; fi
 # kill -0 alone is not enough: a dead poll loop's pid can be reused by an
 # unrelated process (2026-12-22 false-alive blocked restart ~6 min).
@@ -219,7 +219,7 @@ NONCE=$(cat "$BASE/state/pending-nonce.txt" 2>/dev/null | tr -d ' \n')
 # a paid nonce.
 if [ -z "$NONCE" ]; then NONCE=$(date +%s%3N); echo "$NONCE" > "$BASE/state/pending-nonce.txt"; log "no pending nonce; minted fresh nonce $NONCE for next claim"; fi
 log "poll loop started (pid $$): address $ADDR nonce $NONCE, every 10-15s, direct async POST IPv4/IPv6/residential rotate"
-residential_ensure_active
+if [ "$RESIDENTIAL_ENABLED" = "1" ]; then residential_ensure_active; fi
 
 # 余额巡检：每 20 次尝试前查一次链上余额（首次也查）。
 # 覆盖「grant 已到账但 CLI 响应丢失/超时」的情况——不只靠 exit 0 停机。
@@ -439,11 +439,11 @@ while true; do
   # quick mode: a 202 pending returns immediately, same nonce re-POST next
   # round. Per-line ip_cooldown: a cooled line is skipped for the next line
   # instead of pausing the whole loop; all cooled -> sleep 60s.
-  case $((ATTEMPT % 3)) in
-    1) LINES="4 6 residential" ;;
-    2) LINES="6 residential 4" ;;
-    *) LINES="residential 4 6" ;;
-  esac
+  if [ -n "${FLOP_CLAIM_LINES:-}" ]; then read -r -a _ALL_LINES <<< "$FLOP_CLAIM_LINES"
+  elif [ "$RESIDENTIAL_ENABLED" = "1" ]; then _ALL_LINES=(4 6 residential)
+  else _ALL_LINES=(4 6); fi
+  _N=${#_ALL_LINES[@]}; _OFF=$(( (ATTEMPT - 1) % _N )); LINES=""
+  for ((_k=0; _k<_N; _k++)); do LINES="$LINES ${_ALL_LINES[$(( (_OFF + _k) % _N ))]}"; done
   FAM=""
   for CAND in $LINES; do
     case "$CAND" in 4) CDLINE=cli ;; 6) CDLINE=v6 ;; *) CDLINE=residential ;; esac

@@ -97,26 +97,27 @@ if (process.argv[3] === 'residential' || process.argv[3] === 'residential-probe'
   const probe = process.argv[3] === 'residential-probe';
   let active = {};
   try { active = JSON.parse(fs.readFileSync(path.join(BASE, 'state/residential-active.json'), 'utf8')); } catch {}
-  const socksPort = probe ? Number(process.argv[4])
+  let socksPort = probe ? Number(process.argv[4])
     : Number(process.env.FLOP_residential_PORT || active.port || 10000);
-  const [poolLabel, poolExit] = residential_POOL[socksPort] || ['jp-03-legacy', '0.0.0.0'];
+  let [poolLabel, poolExit] = residential_POOL[socksPort] || ['jp-03-legacy', '0.0.0.0'];
   let socksHost, socksUser, socksPw, viaHttpProxy = true, httpProxyUrl = null;
   const { loadProxies } = await import('./local/claim_signer.mjs');
-  const proxyEntries = isAws ? [] : loadProxies(BASE);
+  const proxyEntries = loadProxies(BASE);
   if (proxyEntries.length) {
     let entry = null;
     const sel = process.argv[4];
-    if (probe && sel !== undefined) entry = proxyEntries.find((e) => String(e.port) === sel || e.label === sel) || proxyEntries[Number(sel)] || null;
+    if (probe && sel !== undefined) entry = (/^\d+$/.test(sel) && proxyEntries[Number(sel)]) ? proxyEntries[Number(sel)] : proxyEntries.find((e) => e.label === sel || String(e.port) === sel) || null;
     if (!entry) {
       let act = {}; try { act = JSON.parse(fs.readFileSync(path.join(BASE, 'state/residential-active.json'), 'utf8')); } catch {}
       entry = proxyEntries[act.index ?? 0] || proxyEntries.find((e) => e.port === act.port) || proxyEntries[0];
     }
+    if (!entry) { console.log(JSON.stringify({ probe, ok: false, error: 'proxy entry not found' })); process.exit(0); }
     socksHost = entry.host; socksPort = Number(entry.port);
     socksUser = entry.user || ''; socksPw = entry.pass || '';
     poolLabel = entry.label || 'residential'; poolExit = entry.expectedExit || '';
     viaHttpProxy = !!entry.viaHttpProxy; httpProxyUrl = entry.httpProxy || null;
   }
-  if (socksPort === 10000) {
+  else if (socksPort === 10000) {
     const credLine = fs.readFileSync(path.join(home, 'workspace/oracle-arm/proxy-credentials.txt'), 'utf8')
       .split('\n').find(l => l.startsWith('micro-1 '));
     [, , socksHost, , socksUser, socksPw] = credLine.split(/\s+/);
@@ -155,23 +156,28 @@ if (process.argv[3] === 'residential' || process.argv[3] === 'residential-probe'
     sock.on('data', onData); sock.on('error', onErr); sock.once('close', onClose); sock.once('end', onClose);
   });
   try {
-    const sock = net.connect({ host: proxy.hostname, port: Number(proxy.port || 3128), timeout: remaining() });
+    const sock = viaHttpProxy ? net.connect({ host: proxy.hostname, port: Number(proxy.port || 3128), timeout: remaining() }) : net.connect({ host: socksHost, port: socksPort, timeout: remaining() });
     await new Promise((resolve, reject) => { sock.once('connect', resolve); sock.once('error', reject); sock.once('timeout', () => reject(new Error('proxy connect timeout'))); });
     sock.setTimeout(remaining(), () => sock.destroy(new Error('residential chain timeout')));
-    let connectReq = `CONNECT ${socksHost}:${socksPort} HTTP/1.1\r\nHost: ${socksHost}:${socksPort}\r\n`;
-    if (proxy.username) connectReq += 'Proxy-Authorization: Basic ' +
-      Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password || '')}`).toString('base64') + '\r\n';
-    sock.write(connectReq + '\r\n');
-    const [head, rest0] = await readUntil(sock, '\r\n\r\n');
-    if (!head.toString().includes(' 200')) throw new Error('proxy CONNECT failed: ' + head.toString().split('\r\n')[0]);
-    if (rest0.length) throw new Error('unexpected bytes after CONNECT');
-    sock.write(Buffer.from([0x05, 0x01, 0x02]));
+    if (viaHttpProxy) {
+      let connectReq = `CONNECT ${socksHost}:${socksPort} HTTP/1.1\r\nHost: ${socksHost}:${socksPort}\r\n`;
+      if (proxy.username) connectReq += 'Proxy-Authorization: Basic ' +
+        Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password || '')}`).toString('base64') + '\r\n';
+      sock.write(connectReq + '\r\n');
+      const [head, rest0] = await readUntil(sock, '\r\n\r\n');
+      if (!head.toString().includes(' 200')) throw new Error('proxy CONNECT failed: ' + head.toString().split('\r\n')[0]);
+      if (rest0.length) throw new Error('unexpected bytes after CONNECT');
+    }
+    const useAuth = Boolean(socksUser);
+    sock.write(Buffer.from([0x05, 0x01, useAuth ? 0x02 : 0x00]));
     const [greet] = await readN(sock, 2);
-    if (greet[0] !== 0x05 || greet[1] !== 0x02) throw new Error('socks greeting rejected');
-    const un = Buffer.from(socksUser), pw = Buffer.from(socksPw);
-    sock.write(Buffer.concat([Buffer.from([0x01, un.length]), un, Buffer.from([pw.length]), pw]));
-    const [auth] = await readN(sock, 2);
-    if (auth[1] !== 0x00) throw new Error('socks auth failed');
+    if (greet[0] !== 0x05 || greet[1] !== (useAuth ? 0x02 : 0x00)) throw new Error('socks greeting rejected');
+    if (useAuth) {
+      const un = Buffer.from(socksUser), pw = Buffer.from(socksPw);
+      sock.write(Buffer.concat([Buffer.from([0x01, un.length]), un, Buffer.from([pw.length]), pw]));
+      const [auth] = await readN(sock, 2);
+      if (auth[1] !== 0x00) throw new Error('socks auth failed');
+    }
     const hb = Buffer.from(targetHost);
     sock.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x03, hb.length]), hb, Buffer.from([0x01, 0xbb])]));
     const [rep, rest1] = await readN(sock, 4);
