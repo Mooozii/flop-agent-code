@@ -342,11 +342,12 @@ except Exception: print('?')" 2>/dev/null)
   done
   if [ -z "$free" ] || [ "$free" = "?" ]; then
     log "balance check (attempt $ATTEMPT): query failed, continuing claims"
-    return
+    return 1
   fi
   log "balance check (attempt $ATTEMPT): free=$free"
   BAL_LAST="$free"
   grant_baseline_update "$free"
+  return 0
   # User decision 2026-12-09: poll keeps claiming after a grant (spend may
   # fail; refill claiming continues). Balance check is log-only, never stops.
 }
@@ -383,6 +384,10 @@ elif out.get('acceptedPending') or out.get('status')=='pending':
     if not d.get('acceptedAt'):
         d['acceptedAt']=now; d['balanceAtAccept']=bal
     d['lastPendingAt']=now; d['bare502']=0
+elif out.get('postAccepted'):
+    if not d.get('acceptedAt'):
+        d['acceptedAt']=now; d['balanceAtAccept']=bal
+    if out.get('bare502'): d['bare502']=int(d.get('bare502') or 0)+1
 elif out.get('bare502'):
     if d.get('acceptedAt'): d['bare502']=int(d.get('bare502') or 0)+1
 elif out.get('success') or out.get('txHash') or out.get('status')=='paid':
@@ -398,8 +403,14 @@ elif d.get('acceptedAt') and now-int(d['acceptedAt'])>7200:
     reason='pending-ttl-120m'
 elif d.get('acceptedAt') and now-int(d['acceptedAt'])>300 and int(d.get('bare502') or 0)>=5:
     reason='bare502'
-if (reason and bal is not None and d.get('balanceAtAccept') is not None
-    and bal<=float(d['balanceAtAccept'])+0.01):
+baseline_ok=True
+if d.get('balanceAtAccept') is None:
+    try:
+        base=json.load(open(os.path.join(state,'grant-accounting.json'))).get('baselineBalance')
+        if base is not None and bal is not None: baseline_ok = bal <= float(base)+0.01
+    except Exception: pass
+if (reason and bal is not None and baseline_ok
+    and (d.get('balanceAtAccept') is None or bal<=float(d['balanceAtAccept'])+0.01)):
     new_nonce=max(now*1000,int(nonce)+1)
     pend=os.path.join(state,'pending-nonce.txt')
     try: cur=open(pend).read().strip()
@@ -440,7 +451,7 @@ while true; do
     sleep 60
     continue
   fi
-  if [ "$FAM" = "residential" ]; then LABEL="residential"; TMO=25; else LABEL="IPv$FAM"; TMO=60; fi
+  if [ "$FAM" = "residential" ]; then LABEL="residential"; TMO=35; else LABEL="IPv$FAM"; TMO=60; fi
   OUT=$(FLOP_CLAIM_QUICK=1 timeout "$TMO" node "$BASE/claim_direct.mjs" "$NONCE" "$FAM" 2>/tmp/flop_poll_err.txt)
   CODE=$?
   ERR=$(cat /tmp/flop_poll_err.txt 2>/dev/null | head -c 300)
@@ -480,13 +491,18 @@ while true; do
   # FIX6 two-step zombie rotation: if accepted>5min (300s) and bare502>=5,
   # refresh balance live first (BAL_LAST lags up to 20 attempts; a grant
   # landed 2min ago must block rotation), then let zombie_update decide.
-  if python3 -c "
+  if OUT_JSON="$OUT" NONCE="$NONCE" python3 -c "
 import json,time,os
+out=json.loads(os.environ.get('OUT_JSON') or '{}')
+if out.get('reason') in ('transfer_failed','transfer_preparation_failed'): raise SystemExit(0)
 try: d=json.load(open('$STATE/zombie-202.json'))
 except Exception: raise SystemExit(1)
-raise SystemExit(0 if d.get('acceptedAt') and time.time()-int(d['acceptedAt'])>300 and int(d.get('bare502') or 0)>=5 else 1)" 2>/dev/null; then
+if str(d.get('nonce'))!=os.environ.get('NONCE'): raise SystemExit(1)
+age=time.time()-int(d['acceptedAt']) if d.get('acceptedAt') else 0
+extra=1 if out.get('bare502') and 'faucet_busy' not in json.dumps(out) else 0
+raise SystemExit(0 if age>7200 or (age>300 and int(d.get('bare502') or 0)+extra>=5) else 1)" 2>/dev/null; then
     log "zombie-202 pre-rotation: refreshing balance live before rotation decision"
-    check_balance
+    if ! check_balance; then BAL_LAST=""; log "zombie-202 pre-rotation: live balance failed; fail-closed, no rotation this round"; fi
   fi
   ZOMBIE_OUT=$(zombie_update "$OUT")
   case "$ZOMBIE_OUT" in

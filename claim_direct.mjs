@@ -229,7 +229,7 @@ const req = https.request('https://faucet.flop.network/v1/testnet/agent-claims',
             r2.on('timeout',()=>r2.destroy(new Error('status timeout')));
             r2.on('error',reject); r2.end();
           });
-          if (st.httpStatus === 200 || st.httpStatus === 502) { parsed = st; break; }
+          if (st.httpStatus === 200 || st.httpStatus === 502) { parsed = { ...st, postAccepted: true }; break; }
           parsed = { status: 'pending', note: 'async queue, still waiting at deadline check' };
         } catch { /* keep polling until deadline */ }
       }

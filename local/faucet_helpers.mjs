@@ -10,7 +10,7 @@ export function zombieFlags(httpStatus, parsed) {
 }
 // One lightweight /status probe for quick 202+receipt. fetchImpl
 // injectable for fake-faucet tests; receipt never returned/logged.
-export async function probeClaimStatus(receipt, { fetchImpl = fetch, base = 'https://faucet.flop.network', timeoutMs = 10000 } = {}) {
+export async function probeClaimStatus(receipt, { fetchImpl = fetch, base = 'https://faucet.flop.network', timeoutMs = 8000 } = {}) {
   try {
     const r = await fetchImpl(`${base}/v1/testnet/agent-claims/status`, {
       headers: { authorization: `Bearer ${receipt}` },
@@ -24,8 +24,11 @@ export async function probeClaimStatus(receipt, { fetchImpl = fetch, base = 'htt
 export async function applyQuickStatusProbe(httpStatus, parsed, opts = {}) {
   if (httpStatus !== 202 || !parsed?.receipt) return { finalStatus: httpStatus, parsed };
   const st = await probeClaimStatus(parsed.receipt, opts);
-  if (!st) return { finalStatus: 202, parsed };
-  if (st.httpStatus === 200 || st.httpStatus === 502)
-    return { finalStatus: st.httpStatus, parsed: { ...st.parsed, httpStatus: st.httpStatus } };
-  return { finalStatus: 202, parsed };
+  if (!st) return { finalStatus: 202, parsed: { ...parsed, postAccepted: true } };
+  const terminal = ['transfer_failed', 'transfer_preparation_failed'].includes(st.parsed?.reason);
+  if (st.httpStatus === 200 || st.httpStatus === 502 || terminal) {
+    const clean = { ...st.parsed }; delete clean.receipt;
+    return { finalStatus: st.httpStatus, parsed: { ...clean, httpStatus: st.httpStatus, postAccepted: true } };
+  }
+  return { finalStatus: 202, parsed: { ...parsed, postAccepted: true } };
 }

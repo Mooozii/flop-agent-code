@@ -22,6 +22,7 @@ for (const [m, wantBare, wantPend] of [["text502", true, false], ["num502", true
   const r = await applyQuickStatusProbe(202, { receipt: "secret-receipt" }, { base });
   const f = zombieFlags(r.finalStatus, r.parsed);
   ok(`fake faucet ${m}`, f.bare502 === wantBare && (m !== "pend" || r.finalStatus === 202));
+  ok(`fake faucet ${m} postAccepted no receipt leak`, r.parsed.postAccepted === true && !("receipt" in r.parsed) || m === "pend");
 }
 srv.close();
 console.log(`faucet_helpers_test: ${n} PASS`);

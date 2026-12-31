@@ -380,6 +380,8 @@ done
 if echo "$CLAIM_OUT" | grep -q 'ip_cooldown'; then
   RA_SEC=$(echo "$CLAIM_OUT" | python3 -c "import re,sys; m=re.search(r'retry in (\d+) min', sys.stdin.read()); print(int(m.group(1))*60 if m else 3600)" 2>/dev/null)
   python3 "$BASE/local/ip_cooldown.py" record cli "${RA_SEC:-3600}" | tee -a "$LOG"
+elif echo "$CLAIM_OUT" | grep -q 'faucet_rate_limited'; then
+  log "CLI 429 rate-limited; skipping direct IPv4 POST this run"
 elif ! echo "$CLAIM_OUT" | grep -q '"ok": true'; then
   log "CLI claim not ok after 3 tries; trying direct POST same nonce"
   DIRECT_OUT=$(node "$BASE/claim_direct.mjs" "$NONCE" 2>&1)
@@ -670,7 +672,7 @@ RESCUE_ESCROW="0.52"; RESCUE_FEE_GATE_X=35; RESCUE_MODE="0"
 # Marker: state/cycle-lock.json {cumulativeMinerPaid, settledAt}; legacy
 # settled-since-grant flag honoured by mtime. Reset on grant landed (poll
 # GRANT LANDED, or balance jump >0.5 in this run) and on agent_spend_missing
-# (settled did not count / new cycle). Stale guard: lock expires 48h after
+# (settled did not count / new cycle). Stale guard: blind expiry disabled (timeout 0) after
 # settledAt (rolling 24h cap reset + queue time; after that a stuck marker
 # must not deadlock spending forever) and is then cleared with a log line.
 CYCLE_LOCK_BELOW=10; CYCLE_LOCK_MIN_MINER_PAID="0.425"; CYCLE_LOCK_TIMEOUT_SECS="${FLOP_CYCLE_LOCK_TIMEOUT_SECS:-0}"
