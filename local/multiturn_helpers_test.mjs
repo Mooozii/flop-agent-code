@@ -316,7 +316,7 @@ if (blake2AsHex) {
 // journal rotation: failed full-budget reserve in old dir, new dir clean
 if (sdk) {
   const root = mkdtempSync(join(tmpdir(), "mt-journal-"));
-  const genesis = "0x" + "1".repeat(64), owner = "5Fz9f4gde5kT567Vc4Xo1XDd2NBrZwnq8Ra98AKwkLi1uBub";
+  const genesis = "0x" + "1".repeat(64), owner = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
   const payersRoot = join(root, "payers");
   const entry = (txHash) => ({
     kind: "open", genesis, owner, signer: owner, channel: "0x" + "2".repeat(64),

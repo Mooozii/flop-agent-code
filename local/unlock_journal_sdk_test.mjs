@@ -7,7 +7,7 @@ import { join } from "node:path";
 import * as sdk from "./node_modules/@flop-labs/sdk/dist/index.js";
 const cc = sdk.computeChannel;
 const GENESIS = "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800";
-const OWNER = "5Fz9f4gde5kT567Vc4Xo1XDd2NBrZwnq8Ra98AKwkLi1uBub";
+const OWNER = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
 let n = 0; const ok = (name, cond) => { n++; assert(cond, name); console.log(`PASS ${name}`); };
 const root = mkdtempSync(join(tmpdir(), "unlock-journal-"));
 try {
