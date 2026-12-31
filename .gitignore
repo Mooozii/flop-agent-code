@@ -1,0 +1,6 @@
+identity.json
+identity/
+state/
+local/node_modules/
+local/package.json
+local/package-lock.json

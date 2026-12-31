@@ -11,7 +11,7 @@ cap = open('local/cap_history.py').read()
 timeout = open('local/channel_timeout.mjs').read()
 checks = []
 def chk(name, cond): checks.append((name, bool(cond)))
-chk('single fee gate 70', cfg['singleTurn']['feeGateX'] == 70 and 'mult > 70' in daily)
+chk('single fee gate 70', cfg['singleTurn']['feeGateX'] == 70 and 'FLOP_SINGLE_FEE_GATE_X' in daily and 'FLOP_TOP_FEE_UNLOCK' in daily)
 chk('hard reserve 1.5 daily', cfg['hardReserveFlop'] == 1.5 and 'HARD_RESERVE="1.50"' in daily)
 chk('multi fee gate 100 BatchB', cfg['multiTurn']['feeGateX'] == 100 and 'FEE_GATE_X = 100' in mt and '100n * 10n ** 18n' in mt)
 chk('multi survival floor', 'survivalFloor' in mt and '2 * (0.55 +' in mt)

@@ -1,5 +1,26 @@
 # FLOP Agent Code
 
+## Downstream Deployment & Upstream Sync Guide
+
+Clone this repo and run the upstream scripts as-is; update with `git pull --ff-only`. Do NOT ask an AI agent to rewrite this into a standalone single-file agent (e.g. agent.mjs) — that drops upstream fixes and regression tests.
+
+All personal configuration lives in gitignored paths only:
+- `identity.json` + `identity/` — either `mnemonic.txt`, or `keystore.json` + `password.txt`
+- `state/local.env` — optional switches, defaults match upstream behavior:
+  ```
+  FLOP_CYCLE_LOCK_TIMEOUT_SECS=0
+  FLOP_BARE_UNLOCK=1
+  FLOP_MULTITURN_ENABLED=1
+  FLOP_SINGLE_FEE_GATE_X=70
+  FLOP_TOP_FEE_UNLOCK=1
+  FLOP_CLAIM_LINES="4 6"
+  ```
+- `state/proxies.json` (chmod 600) — optional SOCKS5 list, e.g. `[{"label":"jp-1","host":"1.2.3.4","port":1080,"user":"","pass":"","expectedExit":"","viaHttpProxy":false}]`; absent = direct lines only
+- `state/multiturn/enabled` — touch to enable multi-turn
+
+After every `git pull`, run `bash check_config.sh && bash self_test.sh`. If `poll_claim.sh` changed, manually restart the resident poll process.
+
+
 Execution scripts for a FLOP Network Testnet agent: claim faucet FLOP, spend it on settled inference, refund stuck channels, avoid balance deadlock at high fee multipliers.
 
 **Guide:** Newcomers starting from zero should begin with the prompt repo https://github.com/Mooozii/flop-agent-prompt (hand it to your agent to cold-start the setup). Existing script owners updating an already-running setup: check this repo's latest commits and `flop.config.json` and diff against your local scripts — no need to re-read the full prompt.

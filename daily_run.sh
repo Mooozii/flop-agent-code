@@ -144,9 +144,10 @@
 # appear automatically), a free public API (miners earn for serving it, agents
 # DON'T — do not use it for voucher earning).
 set -u
-BASE="$HOME/workspace/flop-testnet"
+BASE="${FLOP_BASE:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 STATE="$BASE/state"
 mkdir -p "$STATE"
+[ -f "$STATE/local.env" ] && { set -a; source "$STATE/local.env"; set +a; }
 JST_DATE=$(TZ=Asia/Tokyo date +%F)
 JST_NOW=$(TZ=Asia/Tokyo date '+%F %T JST')
 ADDR=$(python3 -c "import json;print(json.load(open('$BASE/identity.json'))['address'])")
@@ -176,7 +177,7 @@ json_get() { python3 -c "import json,sys; d=json.load(sys.stdin); print(d$1)" 2>
 # REVIEW1 P1-3 (2026-12-25): the old "already claimed+settled today" early
 # exit is DELETED — under the 100 FLOP/day multi-turn regime it skipped the
 # poll watchdog, timeout refunds and same-day refill unlocks.
-if [ -f "$STATE/multiturn/enabled" ]; then
+if [ "${FLOP_MULTITURN_ENABLED:-1}" = "1" ] && [ -f "$STATE/multiturn/enabled" ]; then
   timeout 240 node "$BASE/multiturn_run.mjs" --watch 2>/dev/null | tee -a "$LOG" || log "WARN multiturn watch failed/timed out"
   timeout 180 node "$BASE/multiturn_run.mjs" --check 9>&- 2>/dev/null | tee -a "$LOG" || log "WARN multiturn check failed/timed out"
   if [ -s "$STATE/multiturn/ALERT.txt" ]; then log "MULTITURN ALERTS: $(tail -n 3 "$STATE/multiturn/ALERT.txt" | tr '\n' ';')"; fi
@@ -815,7 +816,7 @@ else:
     high_since=d.get('high_since') or now
 d={'high_since':high_since,'failed_burns':failed,'cycle_failed_burns':cycle,'cycle_started_at':cycle_start}
 tmp=path+'.tmp'; json.dump(d,open(tmp,'w')); os.replace(tmp,path)
-unlock=1 if (mult>70 and len(failed)<maxatt and cycle<maxatt) else 0
+unlock=1 if (mult>float(os.environ.get("FLOP_SINGLE_FEE_GATE_X","70")) and os.environ.get("FLOP_TOP_FEE_UNLOCK","1")=="1" and len(failed)<maxatt and cycle<maxatt) else 0
 print(unlock, maxatt-max(len(failed),cycle), (now-high_since) if high_since else 0)
 PYEOF
 )
@@ -823,7 +824,7 @@ PYEOF
       if python3 -c "
 import sys
 mult=float('$FEE_MULT')
-sys.exit(0 if mult > 70 else 1)" 2>/dev/null; then
+sys.exit(0 if mult > float("${FLOP_SINGLE_FEE_GATE_X:-70}") else 1)" 2>/dev/null; then
         if [ "$TOP_FEE_UNLOCK" = "1" ]; then
           log "UNLOCK >70x: multiplier ${FEE_MULT}x, direct unlock allowed (no 24h wait); 1 at a time, dynamic escrow, failed-burn quota remaining $TOP_FEE_ATTEMPTS_REMAINING (settled unlock free, grant resets), unlock floor $UNLOCK_FLOOR"
         elif [ -f "$STATE/unlock-exception-once" ]; then
@@ -1483,6 +1484,7 @@ PYEOF
   }
   NO_BARE_FALLBACK=0
   bare_unlock_fallback() {
+    [ "${FLOP_BARE_UNLOCK:-1}" = "1" ] || { log "bare unlock fallback disabled via FLOP_BARE_UNLOCK"; return 0; }
     [ "${UNLOCK_NEEDED:-0}" = "1" ] && [ "$SKIP_SPEND" != "1" ] || return 0
     if (( $(date +%s) - RUN_START > 2100 )); then log "bare unlock fallback skipped: run budget >2100s"; return 0; fi
     python3 -c "import sys; sys.exit(0 if float('$BAL_AFTER') >= 0.55 + float('${FEE_MULT:-100}')*0.010 + float('${TIP_FLOP:-0.1}') + 0.27 else 1)" 2>/dev/null || { log "bare unlock fallback skipped: balance $BAL_AFTER below 0.55+fee+tip+0.27"; return 0; }

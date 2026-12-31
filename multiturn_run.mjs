@@ -39,6 +39,8 @@
 // parallel slot. Heartbeat and hook --check can never both launch.
 import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync, openSync, readdirSync, unlinkSync, renameSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Keyring } from "./local/node_modules/@polkadot/keyring/index.js";
 import { cryptoWaitReady, blake2AsHex } from "./local/node_modules/@polkadot/util-crypto/index.js";
 import * as sdk from "./local/node_modules/@flop-labs/sdk/dist/index.js";
@@ -57,7 +59,7 @@ import {
 } from "./local/multiturn_helpers.mjs";
 
 const cc = sdk.computeChannel;
-const BASE = "/home/hatch/workspace/flop-testnet";
+const BASE = process.env.FLOP_BASE || dirname(fileURLToPath(import.meta.url));
 const MT = `${BASE}/state/multiturn`;
 const MODEL = "qwen/qwen3-14b";
 const ESCROW = 1_000_000_000_000_000_000n; // exactly 1.0 FLOP in planck

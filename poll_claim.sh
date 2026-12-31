@@ -16,14 +16,16 @@
 # 日志：  ~/workspace/flop-testnet/state/poll-loop.log
 # ============================================================
 set -u
-BASE="$HOME/workspace/flop-testnet"
+BASE="${FLOP_BASE:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 STATE="$BASE/state"
 LOG="$STATE/poll-loop.log"
 PIDFILE="$STATE/poll-loop.pid"
-ADDR="ADDRESS_REDACTED"
+ADDR=$(python3 -c "import json;print(json.load(open('$BASE/identity.json'))['address'])" 2>/dev/null)
+[ -n "$ADDR" ] || { echo "poll_claim: cannot read address from $BASE/identity.json; exiting" >&2; exit 1; }
 export PATH="$BASE/local/node_modules/.bin:$PATH"
 
 mkdir -p "$STATE"
+[ -f "$STATE/local.env" ] && { set -a; source "$STATE/local.env"; set +a; }
 # kill -0 alone is not enough: a dead poll loop's pid can be reused by an
 # unrelated process (2026-12-22 false-alive blocked restart ~6 min).
 # Verify the pid's cmdline really is poll_claim.sh.

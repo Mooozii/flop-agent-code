@@ -16,22 +16,19 @@ const require = createRequire(import.meta.url);
 // 2026-12-01 18:49 and 20:25 JST). Fall back to the global install if present.
 let u;
 for (const p of [
-  path.join(process.env.HOME, 'workspace/flop-testnet/local/node_modules/@polkadot/util-crypto'),
-  path.join(process.env.HOME, 'workspace/flop-testnet/local/node_modules/@flop-labs/cli/node_modules/@polkadot/util-crypto'),
+  path.join(BASE, 'local/node_modules/@polkadot/util-crypto'),
+  path.join(BASE, 'local/node_modules/@flop-labs/cli/node_modules/@polkadot/util-crypto'),
   '/usr/lib/node_modules/@flop-labs/cli/node_modules/@polkadot/util-crypto',
 ]) { try { u = require(p); break; } catch {} }
 if (!u) throw new Error('util-crypto not found (local or global install)');
 await u.cryptoWaitReady();
-const home = process.env.HOME;
-const pub = JSON.parse(fs.readFileSync(path.join(home, 'workspace/flop-testnet/identity.json'), 'utf8'));
+const BASE = process.env.FLOP_BASE || path.dirname(new URL(import.meta.url).pathname);
+const pub = JSON.parse(fs.readFileSync(path.join(BASE, 'identity.json'), 'utf8'));
 const nonce = process.argv[2];
 if (!/^\d{1,19}$/.test(nonce || '')) { console.error('nonce required, decimal up to 19 digits'); process.exit(2); }
-const mnemonic = fs.readFileSync(path.join(home, 'workspace/flop-testnet/identity/mnemonic.txt'), 'utf8').trim();
-const pair = u.ed25519PairFromSeed(u.mnemonicToMiniSecret(mnemonic));
-if (u.encodeAddress(pair.publicKey, 42) !== pub.address) { console.error('key mismatch'); process.exit(3); }
 const msg = `flop-faucet-agent/v1|${pub.genesis}|${pub.address}|${nonce}`;
-const sig = u.ed25519Sign(new TextEncoder().encode(msg), pair);
-const sigHex = '0x' + Buffer.from(sig).toString('hex');
+const { signClaimMessage } = await import('./local/claim_signer.mjs');
+const sigHex = await signClaimMessage(BASE, pub, msg);
 const body = JSON.stringify({ address: pub.address, nonce, signature: sigHex, async: true }); // async receipt queue (live 2026-12-09, /chain asyncClaims:true)
 
 // Batch A zombie-202 classification: bare502 = HTTP 502 with no structured
@@ -98,7 +95,7 @@ const residential_POOL = { // port: [label, expectedExit]
 if (process.argv[3] === 'residential' || process.argv[3] === 'residential-probe') {
   const probe = process.argv[3] === 'residential-probe';
   let active = {};
-  try { active = JSON.parse(fs.readFileSync(path.join(home, 'workspace/flop-testnet/state/residential-active.json'), 'utf8')); } catch {}
+  try { active = JSON.parse(fs.readFileSync(path.join(BASE, 'state/residential-active.json'), 'utf8')); } catch {}
   const socksPort = probe ? Number(process.argv[4])
     : Number(process.env.FLOP_residential_PORT || active.port || 10000);
   const [poolLabel, poolExit] = residential_POOL[socksPort] || ['jp-03-legacy', '0.0.0.0'];
@@ -198,7 +195,7 @@ if (process.argv[3] === 'residential' || process.argv[3] === 'residential-probe'
     const out = { httpStatus, nonce, address: pub.address, line: 'residential', residentialPort: socksPort, residentialLabel: poolLabel, residentialExit: poolExit, ...finalParsed, ...zombieFlags(finalStatus, finalParsed) };
     delete out.signature; delete out.receipt;
     console.log(JSON.stringify(out, null, 2));
-    const stateDir = path.join(home, 'workspace/flop-testnet/state');
+    const stateDir = path.join(BASE, 'state');
     fs.mkdirSync(stateDir, { recursive: true });
     fs.writeFileSync(path.join(stateDir, 'last-claim.json'), JSON.stringify({ jst: new Date(Date.now() + 9*3600*1000).toISOString().slice(0,10), ...out }, null, 2));
   } catch (e) {
@@ -243,7 +240,7 @@ const req = https.request('https://faucet.flop.network/v1/testnet/agent-claims',
     const out = { httpStatus: res.statusCode, nonce, address: pub.address, ...parsed, ...zombieFlags(finalStatus, parsed) };
     delete out.signature; delete out.receipt;
     console.log(JSON.stringify(out, null, 2));
-    const stateDir = path.join(home, 'workspace/flop-testnet/state');
+    const stateDir = path.join(BASE, 'state');
     fs.mkdirSync(stateDir, { recursive: true });
     fs.writeFileSync(path.join(stateDir, 'last-claim.json'), JSON.stringify({ jst: new Date(Date.now() + 9*3600*1000).toISOString().slice(0,10), ...out }, null, 2));
   });

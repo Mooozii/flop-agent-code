@@ -152,8 +152,6 @@ def zombie_bare502_after(events):
 def zombie_rotate(accepted_age_s, bare502, balance, balance_at_accept, busy=False):
     if busy: return False
     return accepted_age_s > 300 and bare502 >= 5 and balance is not None and balance_at_accept is not None and balance <= balance_at_accept + 0.01
-    if cooldown_active: return False
-    return now - last >= 300
 def price_ok_mirror(recent, escrow, fleet_rows=None):
     if not recent: return True
     def dropped(rows, n):
@@ -650,4 +648,6 @@ node local/unlock_journal_sdk_test.mjs
 sdk_rc=$?
 node local/faucet_helpers_test.mjs
 faucet_rc=$?
-[ $py_rc -eq 0 ] && [ $helpers_rc -eq 0 ] && [ $http_rc -eq 0 ] && [ $sdk_rc -eq 0 ] && [ $faucet_rc -eq 0 ]
+node local/claim_signer_test.mjs
+signer_rc=$?
+[ $py_rc -eq 0 ] && [ $helpers_rc -eq 0 ] && [ $http_rc -eq 0 ] && [ $sdk_rc -eq 0 ] && [ $faucet_rc -eq 0 ] && [ $signer_rc -eq 0 ]
